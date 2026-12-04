@@ -1,0 +1,94 @@
+name: stack
+
+# The one-command stack (deploy/): its Compose files resolve against the pinned
+# Molebridge release, and a smoke run fetches a page through a plain proxy lane
+# on this Docker host. No VPN runs here (deploy/README.md "What has been tested").
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/**', '.github/workflows/stack.yml']
+  pull_request:
+    paths: ['deploy/**', '.github/workflows/stack.yml', 'src/bilatu/config.py', 'src/bilatu/fetcher.py']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MOLEBRIDGE: v0.14.5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compose files resolve against Molebridge
+        run: |
+          set -eu
+          docker compose version
+          mb=$(mktemp -d)
+          trap 'rm -rf "$mb"' EXIT
+          git clone -q --depth 1 --branch "$MOLEBRIDGE" https://github.com/irashack/molebridge "$mb/molebridge"
+          cp -r deploy "$mb/stack"
+          cd "$mb/stack"
+          sed "s|^MB=.*|MB=$mb/molebridge|" .env.example > .env
+          mkdir -p exit-a/secrets/pia exit-b/secrets/pia exit-b/secrets/proxy exit-b/state/proxy secrets
+          : > exit-b/secrets/crw-proxy.env
+          : > secrets/gluetun-a.env
+          : > secrets/gluetun-b.env
+          # A placeholder line, so the model shows degoog-setup's env_file at work.
+          echo "DEGOOG_SETTINGS_PASSWORDS=placeholder" > secrets/degoog.env
+          printf 'CAMOFOX_API_KEY=placeholder\nCRW_RENDERER__CAMOUFOX__API_KEY=placeholder\n' > secrets/camofox.env
+          : > secrets/camofox-key
+          cp resolv.conf.pia exit-a/resolv.conf
+          cp resolv.conf.mullvad exit-b/resolv.conf
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.gluetun.yaml config -q
+          # Every Molebridge service keeps the shipped image; Bilatu's tools all
+          # sit in exit-a's namespace with no capabilities.
+          docker compose -f compose.yaml config --format json > model.json
+          python3 - <<'PY'
+          import json
+          m = json.load(open("model.json"))["services"]
+          shipped = {m["exit-a"]["image"], m["exit-b"]["image"], m["proxy-b"]["image"]}
+          assert len(shipped) == 1 and "molebridge-core" in shipped.pop(), "Molebridge image changed"
+          def resolv(name):
+              return [v["source"].rsplit("/", 2)[-2] for v in m[name].get("volumes", [])
+                      if v.get("target") == "/etc/resolv.conf"]
+          for name in ("bilatu", "degoog", "degoog-setup", "crw", "crw-b", "lightpanda", "camofox", "trawl", "trawl-b"):
+              assert m[name]["network_mode"] == "service:exit-a", f"{name} is not in exit-a's namespace"
+              assert m[name]["cap_drop"] == ["ALL"], f"{name} keeps capabilities"
+              assert resolv(name) == ["exit-a"], f"{name} doesn't read exit-a's resolv.conf"
+          assert resolv("exit-a") == ["exit-a"] and resolv("exit-b") == ["exit-b"]
+          assert m["exit-a"]["environment"]["SIDECAR_HOST_RESOLVERS"] and m["exit-b"]["environment"]["SIDECAR_HOST_RESOLVERS"]
+          assert m["lightpanda"]["command"][0] == "/bin/lightpanda"
+          assert m["degoog"]["entrypoint"][0] == "bun" and m["degoog"]["user"]
+          # degoog-setup gets the password through env_file (read by the host user), never a
+          # bind mount of the 0600 file, which rootless Podman's container uid can't read.
+          assert not any("degoog.env" in v.get("source", "") for v in m["degoog-setup"].get("volumes", [])), \
+              "degoog-setup mounts secrets/degoog.env"
+          assert "DEGOOG_SETTINGS_PASSWORDS" in m["degoog-setup"]["environment"], "degoog-setup has no env_file"
+          assert m["proxy-b"]["network_mode"] == "service:exit-b"
+          # camofox-browser requires its key, and crw has it to send.
+          cam = m["camofox"]
+          assert "bilatu-camofox" in cam["image"] and cam["environment"]["CAMOFOX_AUTH_MODE"] == "required"
+          # The default stack can build its custom images from source.
+          assert cam["build"]["context"].endswith("/camofox"), "camofox has no local build"
+          for name in ("crw", "crw-b"):
+              assert m[name]["build"]["context"].startswith("https://github.com/fastcrw/crw.git#v"), f"{name} has no build"
+              assert "camoufox" in m[name]["build"]["args"]["CARGO_PKGS"]
+          assert "CAMOFOX_API_KEY" in cam["environment"], "camofox has no key"
+          assert "CRW_RENDERER__CAMOUFOX__API_KEY" in m["crw"]["environment"], "crw has no camofox key"
+          # The proxy lane's trawl never opens a page outside the proxy.
+          assert m["trawl-b"]["environment"]["SCRAPE_MIN_TIER"] == "4"
+          assert "SCRAPE_MIN_TIER" not in m["trawl"]["environment"]
+          print("compose model ok")
+          PY
+          for f in compose.yaml compose.gluetun.yaml; do
+            ! grep -n '@CAMOFOX_IMAGE@\|bilatu-crw:0.49' "$f" || { echo "$f: an image is not pinned" >&2; exit 1; }
+          done
+      - name: Smoke run through a plain proxy lane
+        run: sh deploy/ci/smoke.sh

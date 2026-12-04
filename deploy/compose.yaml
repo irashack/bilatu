@@ -1,0 +1,311 @@
+# Bilatu's one-command stack (deploy/README.md). EXPERIMENTAL: what has and
+# hasn't run on a real host is in deploy/README.md "What has been tested".
+#
+# The shape, after Molebridge's docs/several-exits.md:
+#   - exit-a: a full Molebridge native sidecar (PIA or Mullvad). Bilatu, Degoog,
+#     crw, LightPanda, camofox-browser and trawl all join its namespace, so
+#     everything they open leaves through exit-a's tunnel or not at all.
+#     Bilatu's port is published on exit-a.
+#   - exit-b + proxy-b: a proxy-only Molebridge exit (Mullvad by default): a
+#     native sidecar with nothing in it but `molebridge proxy`. It is Bilatu's
+#     second lane: trawl-b is handed it per request (one server per site), and
+#     crw-b is a crw configured to send everything through it.
+# Add an exit by repeating exit-b, proxy-b and crw-b under a new name, with a
+# directory, an address and a crw port of its own, and a [[lanes]] entry.
+#
+# Every Molebridge service extends the one a pinned Molebridge release ships
+# (MB below), so it keeps the shipped image, capabilities, read-only root,
+# limits and health check. Three things are replaced, never merged:
+# volumes (!override), build and env_file (!reset), and the names.
+# Needs Docker Compose 2.24.4 or later.
+#
+# DNS: each exit, and every application in its namespace, reads its own
+# exit-*/resolv.conf, which names the provider's resolver inside the tunnel
+# (resolv.conf.pia, resolv.conf.mullvad), so lookups leave through the tunnel
+# too. The exit's own lookups (its provider's login and server list, before the
+# tunnel exists) go to *_SIDECAR_HOST_RESOLVERS (Molebridge native-sidecar.md
+# "DNS").
+name: bilatu
+
+x-mb-native: &mb-native
+  file: ${MB:?set MB to the unpacked Molebridge release}/compose.native-sidecar.yaml
+  service: exit
+x-mb-proxy: &mb-proxy
+  file: ${MB:?set MB to the unpacked Molebridge release}/compose.proxy.yaml
+  service: proxy
+# The applications in exit-a's namespace: no privileges, a read-only root, and
+# they start once the exit is healthy (Molebridge docs/native-sidecar.md).
+x-in-exit-a: &in-exit-a
+  network_mode: service:exit-a
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: ["/tmp"]
+  # Every application lists ./exit-a/resolv.conf:/etc/resolv.conf:ro in its
+  # volumes (a merge key can't add to a list).
+  depends_on:
+    exit-a:
+      condition: service_healthy
+      restart: true
+
+# crw with its opt-in Camoufox tier, which no official crw image includes: built
+# from upstream's release tag with upstream's Dockerfile (a long Rust build, once),
+# or set CRW_IMAGE to one you built (README "Configuration").
+x-crw-build: &crw-build
+  context: "https://github.com/fastcrw/crw.git#v0.52.0"
+  args:
+    CARGO_PKGS: "-p crw-server --features cdp,impersonated,camoufox"
+
+services:
+  exit-a:
+    extends: *mb-native
+    build: !reset null
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-exit-a"
+    environment:
+      PROVIDER: "${A_PROVIDER:?set A_PROVIDER}"
+      EXIT_IF: "${A_EXIT_IF:?set A_EXIT_IF}"
+      SERVER: "${A_SERVER:-}"
+      # The project network: the published port's replies, and exit-b's proxy.
+      SIDECAR_LAN_CIDRS: "${PROJECT_SUBNET:?set PROJECT_SUBNET}"
+      SIDECAR_HOST_RESOLVERS: "${A_SIDECAR_HOST_RESOLVERS:?set A_SIDECAR_HOST_RESOLVERS}"
+      PIA_PORT_FORWARD: "off"
+      GATUS_URL: ""
+      GATUS_ENDPOINT: exit-a
+    env_file: !reset []
+    ports:
+      - "${BILATU_PUBLISH:-127.0.0.1:8080}:8080"
+    networks:
+      default:
+        ipv4_address: "${A_ADDRESS:?set A_ADDRESS}"
+    volumes: !override
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+      - ./exit-a/tunnel/wg_confs:/config/wg_confs:ro
+      - ./exit-a/state/panel:/state/panel:ro
+      - ./exit-a/state/applier:/state/applier
+      - type: bind
+        source: ./exit-a/secrets/pia
+        target: /run/secrets/pia
+        read_only: true
+        bind:
+          create_host_path: false
+
+  exit-b:
+    extends: *mb-native
+    build: !reset null
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-exit-b"
+    environment:
+      PROVIDER: "${B_PROVIDER:?set B_PROVIDER}"
+      EXIT_IF: "${B_EXIT_IF:?set B_EXIT_IF}"
+      SERVER: "${B_SERVER:-}"
+      # Only exit-a's address: the replies to the proxy's clients.
+      SIDECAR_LAN_CIDRS: "${A_ADDRESS:?set A_ADDRESS}/32"
+      SIDECAR_HOST_RESOLVERS: "${B_SIDECAR_HOST_RESOLVERS:?set B_SIDECAR_HOST_RESOLVERS}"
+      PIA_PORT_FORWARD: "off"
+      GATUS_URL: ""
+      GATUS_ENDPOINT: exit-b
+    env_file: !reset []
+    networks:
+      default:
+        ipv4_address: "${B_ADDRESS:?set B_ADDRESS}"
+    volumes: !override
+      - ./exit-b/resolv.conf:/etc/resolv.conf:ro
+      - ./exit-b/tunnel/wg_confs:/config/wg_confs:ro
+      - ./exit-b/state/panel:/state/panel:ro
+      - ./exit-b/state/applier:/state/applier
+      - type: bind
+        source: ./exit-b/secrets/pia
+        target: /run/secrets/pia
+        read_only: true
+        bind:
+          create_host_path: false
+
+  proxy-b:
+    extends: *mb-proxy
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-proxy-b"
+    network_mode: service:exit-b
+    depends_on: !override
+      exit-b:
+        condition: service_healthy
+        restart: true
+    environment:
+      PROVIDER: "${B_PROVIDER:?set B_PROVIDER}"
+      TUNNEL_INTERFACE: "${B_EXIT_IF:?set B_EXIT_IF}"
+      PROXY_LISTEN: "${B_ADDRESS:?set B_ADDRESS}:1080"
+      OVERLAY_IF: eth0
+      PROXY_DNS: "${B_PROXY_DNS:-}"
+    volumes: !override
+      - ./exit-b/state/applier:/state/applier:ro
+      - type: bind
+        source: ./exit-b/state/proxy
+        target: /state/proxy
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./exit-b/secrets/proxy
+        target: /run/secrets/proxy
+        read_only: true
+        bind:
+          create_host_path: false
+
+  bilatu:
+    <<: *in-exit-a
+    image: "${BILATU_IMAGE:-bilatu:local}"
+    build: {context: .., dockerfile: Containerfile}
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-bilatu"
+    user: "${PANEL_USER:-1000:1000}"
+    environment:
+      BILATU_CONFIG: /config/bilatu.toml
+    volumes:
+      - ./bilatu.toml:/config/bilatu.toml:ro
+      - ./secrets/bilatu-tokens:/run/secrets/bilatu-tokens:ro
+      - ./exit-b/secrets/proxy/password:/run/secrets/proxy-b-password:ro
+      - ./secrets/camofox-key:/run/secrets/camofox-key:ro
+      - ./state/bilatu:/data
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  degoog:
+    <<: *in-exit-a
+    image: ghcr.io/degoog-org/degoog:1.2.0@sha256:c3a975a2c512300aae942b2d8713be643e457dabf2475adf187536a4a6c6b3dd
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-degoog"
+    # The image's entrypoint script makes /app/data and switches user, which
+    # needs capabilities this stack drops; run the server directly instead.
+    user: "${PANEL_USER:-1000:1000}"
+    entrypoint: [bun, run, src/server/index.ts]
+    environment:
+      HOME: /tmp
+    env_file: [./secrets/degoog.env]   # DEGOOG_SETTINGS_PASSWORDS=...
+    volumes:
+      - ./state/degoog:/app/data
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # Degoog starts with no search engines: this installs some from its official
+  # store through its settings API, then exits (degoog-setup.py).
+  degoog-setup:
+    <<: *in-exit-a
+    image: "${BILATU_IMAGE:-bilatu:local}"
+    build: {context: .., dockerfile: Containerfile}   # Bilatu's image: it has Python
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-degoog-setup"
+    user: "${PANEL_USER:-1000:1000}"
+    restart: on-failure:5
+    entrypoint: [python, /setup/degoog-setup.py]
+    environment:
+      DEGOOG_ENGINES: "${DEGOOG_ENGINES:-duckduckgo,startpage,wikipedia,brave}"
+    # The password as Degoog gets it: Compose reads the file as the host user, so a
+    # 0600 file works under rootless Podman, where a bind mount would be read as
+    # container uid 1000 (a subuid) and refused.
+    env_file: [./secrets/degoog.env]
+    depends_on:
+      exit-a:
+        condition: service_healthy
+      degoog:
+        condition: service_started
+    volumes:
+      - ./degoog-setup.py:/setup/degoog-setup.py:ro
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # Lane a's crw: the whole ladder (HTTP, impersonated, LightPanda, Camoufox).
+  crw:
+    <<: *in-exit-a
+    image: "${CRW_IMAGE:-bilatu-crw:0.52.0}"
+    build: *crw-build
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-crw"
+    command: [crw-server]
+    environment:
+      CRW_CONFIG: /config/crw-a.toml
+    env_file: [./secrets/camofox.env]   # CRW_RENDERER__CAMOUFOX__API_KEY=...
+    volumes:
+      - ./crw-a.toml:/config/crw-a.toml:ro
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # Lane b's crw: HTTP tiers only, every request through proxy-b. Its proxy URL
+  # carries the password, so it comes from a file (CRW_CRAWLER__PROXY=...).
+  crw-b:
+    <<: *in-exit-a
+    image: "${CRW_IMAGE:-bilatu-crw:0.52.0}"
+    build: *crw-build
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-crw-b"
+    command: [crw-server]
+    environment:
+      CRW_CONFIG: /config/crw-proxy.toml
+      CRW_SERVER__PORT: "3001"
+    env_file: [./exit-b/secrets/crw-proxy.env]
+    volumes:
+      - ./crw-proxy.toml:/config/crw-proxy.toml:ro
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  lightpanda:
+    <<: *in-exit-a
+    image: docker.io/lightpanda/browser:1.0.6@sha256:5155055fcc17f274052b39b434eb34857fb6874bc5883ddce229168becbb0910
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-lightpanda"
+    # The full path: a bare `serve` replaces the image's command and isn't found.
+    command: [/bin/lightpanda, serve, --host, 127.0.0.1, --port, "9222"]
+    volumes:
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # camofox-browser with its API key required on every route but /health
+  # (deploy/camofox): every process in exit-a's namespace, and any page a browser
+  # here loads, reaches its port. crw and Bilatu send the key.
+  camofox:
+    <<: *in-exit-a
+    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.1}"
+    build: {context: ./camofox, dockerfile: Containerfile}
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-camofox"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      HOME: /tmp/home
+      CAMOFOX_HOST: 127.0.0.1
+      CAMOFOX_PORT: "9377"
+      CAMOFOX_AUTH_MODE: required
+      CAMOFOX_HEADLESS: "true"
+    env_file: [./secrets/camofox.env]   # CAMOFOX_API_KEY=...
+    volumes:
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # Lane a's trawl: no proxy, so its every tier leaves through exit-a.
+  trawl:
+    <<: *in-exit-a
+    image: ghcr.io/germondai/trawl:1.13.0@sha256:00a6f2e8f8c566b437ce78f2df3ee0d29f01ba10a88df7e80474101e33969562
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-trawl"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      PORT: "8191"
+      SESSION_CACHE_DRIVER: memory
+      HOME: /tmp/home
+      METRICS_DB_PATH: /tmp/trawl.sqlite
+      # Firefox's update checks and media-plugin downloads, off.
+      USER_PREFS: '{"app.update.disabledForTesting": true, "app.update.url": "", "media.gmp-manager.updateEnabled": false, "media.gmp-manager.url": "", "media.gmp-gmpopenh264.enabled": false, "media.gmp-gmpopenh264.autoupdate": false, "media.gmp-widevinecdm.enabled": false, "media.gmp-widevinecdm.autoupdate": false, "media.eme.enabled": false}'
+      BROWSER_POOL_SIZE: "2"
+    volumes:
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+  # Lane b's trawl. Handed proxy-b per request, trawl still opens a page in its
+  # cheaper tiers without it (the browser pool's shared context has no proxy), so
+  # this one starts at tier 4: every page through the proxy it's handed, or
+  # refused, never straight out of exit-a.
+  trawl-b:
+    <<: *in-exit-a
+    image: ghcr.io/germondai/trawl:1.13.0@sha256:00a6f2e8f8c566b437ce78f2df3ee0d29f01ba10a88df7e80474101e33969562
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-trawl-b"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      PORT: "8192"
+      SCRAPE_MIN_TIER: "4"
+      SESSION_CACHE_DRIVER: memory
+      HOME: /tmp/home
+      METRICS_DB_PATH: /tmp/trawl.sqlite
+      # Firefox's update checks and media-plugin downloads, off.
+      USER_PREFS: '{"app.update.disabledForTesting": true, "app.update.url": "", "media.gmp-manager.updateEnabled": false, "media.gmp-manager.url": "", "media.gmp-gmpopenh264.enabled": false, "media.gmp-gmpopenh264.autoupdate": false, "media.gmp-widevinecdm.enabled": false, "media.gmp-widevinecdm.autoupdate": false, "media.eme.enabled": false}'
+      BROWSER_POOL_SIZE: "1"
+    volumes:
+      - ./exit-a/resolv.conf:/etc/resolv.conf:ro
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${PROJECT_SUBNET:?set PROJECT_SUBNET}"

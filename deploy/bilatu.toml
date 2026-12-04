@@ -1,0 +1,22 @@
+# Bilatu in the stack: everything is on 127.0.0.1 in exit-a's namespace.
+degoog = "http://127.0.0.1:4444"
+camofox = "http://127.0.0.1:9377"
+camofox_key_file = "/run/secrets/camofox-key"
+state_file = "/data/state.json"
+tokens_file = "/run/secrets/bilatu-tokens"
+rerank = true
+
+[[lanes]]
+name = "a"                       # exit-a: the whole ladder
+crw = "http://127.0.0.1:3000"
+trawl = "http://127.0.0.1:8191"
+
+[[lanes]]
+name = "b"                       # exit-b's proxy: one server per site
+crw = "http://127.0.0.1:3001"    # crw-b, configured with the proxy itself
+trawl = "http://127.0.0.1:8192"  # trawl-b (SCRAPE_MIN_TIER=4), handed the proxy per request
+proxy = "http://172.31.250.11:1080"   # B_ADDRESS in .env; Molebridge serves HTTP CONNECT and
+                                     # SOCKS5 on one port, and trawl logs in only over HTTP
+proxy_password_file = "/run/secrets/proxy-b-password"
+location = "any"                 # or a country (se), a city (se-got)...
+session_per_site = true

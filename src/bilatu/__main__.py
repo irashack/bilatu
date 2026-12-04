@@ -1,0 +1,40 @@
+"""bilatu serve [--host H] [--port P] | bilatu stdio"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+
+from . import __version__
+from .config import load
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="bilatu", description="Search, fetch and browse for agents and apps.")
+    p.add_argument("--config", help="TOML config (default: $BILATU_CONFIG or ./bilatu.toml)")
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="HTTP: MCP at /mcp, REST at /v1")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8080)
+    sub.add_parser("stdio", help="MCP over stdio, for a local client")
+    rc = sub.add_parser("rerank-check", help="load the reranker model and rank two passages")
+    rc.add_argument("model", nargs="?", default=None)
+    args = p.parse_args(argv)
+    if args.cmd == "rerank-check":
+        from .rerank import DEFAULT_MODEL, check
+        return check(args.model or DEFAULT_MODEL)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = load(args.config)
+    if args.cmd == "serve":
+        import uvicorn
+        from .server import asgi_app
+        uvicorn.run(asgi_app(cfg), host=args.host, port=args.port, log_level="info", access_log=False)
+    else:
+        from .server import build
+        mcp, _ = build(cfg)
+        asyncio.run(mcp.run_stdio_async())
+
+
+if __name__ == "__main__":
+    main()

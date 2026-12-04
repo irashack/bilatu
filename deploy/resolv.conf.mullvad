@@ -1,0 +1,2 @@
+# Mullvad's resolver, reached through the tunnel. Copy to exit-*/resolv.conf.
+nameserver 10.64.0.1

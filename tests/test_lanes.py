@@ -1,0 +1,164 @@
+"""Proxy lanes, a session per site, and the crw-first ladder with per-step caps."""
+import asyncio
+import json
+from urllib.parse import unquote, urlsplit
+
+import httpx
+import pytest
+
+from bilatu.config import Config, Lane, load
+from bilatu.fetcher import Fetcher
+from test_bilatu import crw_blocked, crw_ok, transport, trawl_ok
+
+
+def test_proxy_url_for_a_molebridge_lane(tmp_path):
+    pw = tmp_path / "pw"
+    pw.write_text("s3cret/+:@\n")
+    lane = Lane("mullvad-se", trawl="http://trawl", proxy="socks5h://10.0.0.11:1080",
+                proxy_password_file=str(pw), location="se", session_per_site=True)
+    a, b = lane.trawl_proxy("example.org"), lane.trawl_proxy("bbc.co.uk")
+    pa = urlsplit(a)
+    assert pa.scheme == "http" and pa.hostname == "10.0.0.11" and pa.port == 1080
+    assert unquote(pa.password) == "s3cret/+:@"
+    user = unquote(pa.username)
+    assert user.startswith("se.s_") and len(user) == len("se.s_") + 12
+    assert lane.trawl_proxy("example.org") == a                      # the same site keeps its session
+    assert unquote(urlsplit(b).username) != user                      # another site gets another
+    import re
+    assert re.fullmatch(r"[a-z0-9_-]{1,63}\.[a-z0-9_]{1,32}", user)   # Molebridge's username grammar
+
+
+def test_proxy_url_plain_and_gluetun(tmp_path):
+    assert Lane("gluetun", trawl="http://t", proxy="http://gluetun:8888").trawl_proxy("x.org") == "http://gluetun:8888"
+    pw = tmp_path / "pw"
+    pw.write_text("pw")
+    assert Lane("mb", trawl="http://t", proxy="socks5h://p:1080", proxy_password_file=str(pw)).trawl_proxy("x.org") \
+        == "http://any:pw@p:1080"     # a password and no location: "any"; trawl gets SOCKS with a password as HTTP CONNECT
+    assert Lane("u", trawl="http://t", proxy="socks5h://de@p:1080", proxy_password_file=str(pw),
+                location="se").trawl_proxy("x.org") == "http://de:pw@p:1080"   # a user in the URL is kept
+    assert Lane("old", crw="http://c").trawl_proxy("x.org") is None
+    assert Lane("s", trawl="http://t", proxy="socks5h://p:1080").trawl_proxy("x.org") == "socks5h://p:1080"  # no login: kept
+    assert Lane("s", trawl="http://t", proxy="socks5h://p:1080", location="se").trawl_proxy("x.org") == "http://se@p:1080"
+
+
+@pytest.mark.parametrize("kw, error", [
+    ({}, "neither crw nor trawl"),
+    ({"trawl": "http://t", "proxy": "ftp://p:21"}, "socks5"),
+    ({"trawl": "http://t", "proxy": "socks5h://u:pw@p:1080"}, "proxy_password_file"),
+    ({"trawl": "http://t", "proxy": "socks5h://p:1080", "location": "SE"}, "location"),
+    ({"trawl": "http://t", "proxy": "socks5h://p:1080", "trawl_proxy_file": "/x"}, "both"),
+])
+def test_bad_lanes_refused(kw, error):
+    with pytest.raises(ValueError, match=error):
+        Lane("bad", **kw)
+
+
+def test_config_file_with_proxy_lanes(tmp_path):
+    (tmp_path / "pw").write_text("pw")
+    (tmp_path / "bilatu.toml").write_text(f'''
+ladder = "crw-first"
+[[lanes]]
+name = "pia"
+crw = "http://127.0.0.1:3000"
+trawl = "http://127.0.0.1:8191"
+[[lanes]]
+name = "mullvad-se"
+crw = "http://127.0.0.1:3001"
+trawl = "http://127.0.0.1:8192"
+proxy = "socks5h://198.51.100.11:1080"
+proxy_password_file = "{tmp_path}/pw"
+location = "se"
+session_per_site = true
+[[lanes]]
+name = "gluetun"
+trawl = "http://127.0.0.1:8192"
+proxy = "http://gluetun:8888"
+''')
+    cfg = load(tmp_path / "bilatu.toml")
+    assert [lane.name for lane in cfg.lanes] == ["pia", "mullvad-se", "gluetun"]
+    assert cfg.lanes[2].crw is None
+    (tmp_path / "bad.toml").write_text('ladder = "random"\n[[lanes]]\nname = "a"\ncrw = "http://c"\n')
+    with pytest.raises(ValueError, match="ladder"):
+        load(tmp_path / "bad.toml")
+
+
+def test_proxy_lane_needs_a_trawl_of_its_own(tmp_path):
+    """A trawl handed a proxy per request opens pages directly in its cheaper tiers, so a proxy
+    lane's trawl (SCRAPE_MIN_TIER=4) can't be the one a direct lane uses."""
+    (tmp_path / "bilatu.toml").write_text('''
+[[lanes]]
+name = "pia"
+trawl = "http://127.0.0.1:8191"
+[[lanes]]
+name = "mullvad"
+trawl = "http://127.0.0.1:8191/"
+proxy = "http://proxy:8888"
+''')
+    with pytest.raises(ValueError, match="SCRAPE_MIN_TIER=4"):
+        load(tmp_path / "bilatu.toml")
+
+
+def three_lanes(tmp_path, **kw):
+    (tmp_path / "pw").write_text("pw")
+    return Config(lanes=(Lane("pia", "http://pia-crw", "http://pia-trawl"),
+                         Lane("nord", "http://nord-crw", "http://nord-trawl"),
+                         Lane("mullvad", None, "http://mv-trawl", proxy="socks5h://proxy-b:1080",
+                              proxy_password_file=str(tmp_path / "pw"), location="se", session_per_site=True)),
+                  per_domain_interval=0, allow_private_targets=True, **kw)
+
+
+async def test_crw_first_tries_every_crw_before_a_trawl(tmp_path):
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("nord-crw", "/v1/scrape"): crw_ok()}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(three_lanes(tmp_path), c).fetch("https://example.org/")
+    assert page.ok and page.via.startswith("nord/crw") and calls == [("pia-crw", "/v1/scrape"), ("nord-crw", "/v1/scrape")]
+
+
+async def test_proxy_lane_hands_trawl_its_session(tmp_path):
+    calls, proxies = [], []
+
+    def trawl(req):
+        proxies.append(json.loads(req.content).get("proxy"))
+        return trawl_ok(req)
+    routes = {(h, "/v1/scrape"): crw_blocked for h in ("pia-crw", "nord-crw")}
+    routes.update({("pia-trawl", "/scrape"): lambda r: httpx.Response(500, json={"error": "no"}),
+                   ("nord-trawl", "/scrape"): lambda r: httpx.Response(500, json={"error": "no"}),
+                   ("mv-trawl", "/scrape"): trawl})
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(three_lanes(tmp_path), c).fetch("https://www.example.org/a")
+    assert page.ok and page.via.startswith("mullvad/trawl")
+    assert [t.split(":")[0] for t in page.tried] == ["pia/crw", "nord/crw", "pia/trawl", "nord/trawl", "mullvad/trawl"]
+    assert unquote(urlsplit(proxies[0]).username).startswith("se.s_")
+    assert "pw" not in json.dumps(page.tried)
+
+
+async def test_a_slow_step_hits_its_cap_and_the_next_lane_runs(tmp_path):
+    """PIA's trawl used the whole 90 s on g2.com, so the other lanes never ran."""
+    class T(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.calls = []
+
+        async def handle_async_request(self, request):
+            self.calls.append(request.url.host)
+            if request.url.host.endswith("-crw"):
+                return httpx.Response(403, json={"success": False, "error": "Blocked by anti-bot (datadome)"})
+            if request.url.host == "pia-trawl":
+                await asyncio.sleep(30)
+            return httpx.Response(200, json={"html": "<html><body><p>" + "words " * 200 + "</p></body></html>",
+                                             "status": 200, "tier": 3})
+
+    t = T()
+    async with httpx.AsyncClient(transport=t) as c:
+        f = Fetcher(three_lanes(tmp_path, trawl_timeout=0.2, fetch_deadline=5), c)
+        page = await f.fetch("https://g2.example/reviews")
+    assert page.ok and page.via.startswith("nord/trawl")
+    assert page.tried[2] == "pia/trawl: no answer in 0.2 s"
+
+
+@pytest.mark.parametrize("name", ["bilatu.toml", "bilatu.gluetun.toml", "ci/bilatu.smoke.toml"])
+def test_stack_configs_load(name):
+    """The deploy/ stack's configs pass Bilatu's own checks (a proxy lane on its own trawl)."""
+    from pathlib import Path
+    cfg = load(Path(__file__).parent.parent / "deploy" / name)
+    assert cfg.lanes

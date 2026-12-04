@@ -1,0 +1,57 @@
+# The stack smoke test (.github/workflows/stack.yml): Bilatu with one lane,
+# trawl through a plain HTTP proxy, on a real Docker host with real network.
+# No VPN: it proves the "any proxy" path, not an exit.
+#
+# trawl sits on an internal network whose only way out is the proxy, as a proxy
+# lane's trawl does on Kubernetes: it starts at tier 4
+# (SCRAPE_MIN_TIER), so a page it can't fetch through the proxy fails instead of
+# leaving directly.
+name: bilatu-smoke
+networks:
+  default: {}
+  lane:
+    internal: true
+services:
+  proxy:
+    image: docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    command: [python, -u, /proxy.py, "8888"]
+    volumes: [./proxy.py:/proxy.py:ro]
+    networks: [default, lane]
+  # The browser's own traffic (uBlock Origin's lists, Firefox's services), which
+  # no per-request proxy carries, goes here (USER_PREFS below).
+  bgproxy:
+    image: docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    command: [python, -u, /proxy.py, "8889"]
+    volumes: [./proxy.py:/proxy.py:ro]
+    networks: [default, lane]
+  trawl:
+    image: ghcr.io/germondai/trawl:1.13.0@sha256:00a6f2e8f8c566b437ce78f2df3ee0d29f01ba10a88df7e80474101e33969562
+    shm_size: "1g"
+    environment:
+      PORT: "8191"
+      SCRAPE_MIN_TIER: "4"
+      SESSION_CACHE_DRIVER: memory
+      HOME: /tmp/home
+      METRICS_DB_PATH: /tmp/trawl.sqlite
+      BROWSER_POOL_SIZE: "1"
+      # Camoufox's GeoIP would look up the public address directly at start, which
+      # this network refuses; a public address stands in (it must be in Camoufox's
+      # GeoIP database, which documentation ranges aren't).
+      BROWSER_GEOIP_IP: 9.9.9.9
+      # Firefox's own update checks and media-plugin downloads (aus5.mozilla.org,
+      # update.googleapis.com, openh264), off at the source; a browser-wide proxy
+      # catches anything else that isn't a page. Per-context proxies (the lane's,
+      # per request) take precedence, which the smoke run checks.
+      USER_PREFS: '{"app.update.disabledForTesting": true, "app.update.url": "", "media.gmp-manager.updateEnabled": false, "media.gmp-manager.url": "", "media.gmp-gmpopenh264.enabled": false, "media.gmp-gmpopenh264.autoupdate": false, "media.gmp-widevinecdm.enabled": false, "media.gmp-widevinecdm.autoupdate": false, "media.eme.enabled": false, "network.proxy.type": 1, "network.proxy.http": "bgproxy", "network.proxy.http_port": 8889, "network.proxy.ssl": "bgproxy", "network.proxy.ssl_port": 8889, "network.proxy.share_proxy_settings": true}'
+    networks: [lane]
+  bilatu:
+    image: "${BILATU_IMAGE:-bilatu:smoke}"
+    build: {context: ../.., dockerfile: Containerfile}
+    environment:
+      BILATU_CONFIG: /config/bilatu.toml
+    volumes:
+      - ./bilatu.smoke.toml:/config/bilatu.toml:ro
+      - ./tokens:/run/secrets/bilatu-tokens:ro
+    ports: ["127.0.0.1:18080:8080"]
+    networks: [default, lane]
+    depends_on: [proxy, bgproxy, trawl]

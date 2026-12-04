@@ -1,0 +1,15 @@
+# A proxy lane's crw: HTTP tiers only (a browser tier would not use the
+# proxy). The proxy comes from CRW_CRAWLER__PROXY, in a file because it carries
+# the password.
+[server]
+host = "127.0.0.1"
+port = 3001
+rate_limit_rps = 0
+[request]
+deadline_ms_default = 60000
+[renderer]
+mode = "none"
+[crawler]
+max_concurrency = 2
+requests_per_second = 2.0
+respect_robots_txt = true

@@ -1,0 +1,187 @@
+# Bilatu's stack on gluetun instead of Molebridge (deploy/README.md "With
+# gluetun"). EXPERIMENTAL, like compose.yaml.
+#
+#   - gluetun: the VPN container. Bilatu and its tools join its namespace,
+#     so gluetun's firewall keeps them on the tunnel. Bilatu's port is
+#     published on it.
+#   - gluetun-b: a second VPN container used only as an HTTP proxy (gluetun's
+#     HTTPPROXY), Bilatu's second lane: trawl-b is handed it per request.
+# Settings for each come from its own env file (gluetun's documentation lists
+# them per provider): secrets/gluetun-a.env and secrets/gluetun-b.env.
+name: bilatu-gluetun
+
+x-gluetun: &gluetun
+  image: docker.io/qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+  restart: unless-stopped
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+x-in-gluetun: &in-gluetun
+  network_mode: service:gluetun
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: ["/tmp"]
+  depends_on:
+    gluetun:
+      condition: service_healthy
+      restart: true
+
+# crw with its opt-in Camoufox tier, which no official crw image includes: built
+# from upstream's release tag with upstream's Dockerfile (a long Rust build, once),
+# or set CRW_IMAGE to one you built (README "Configuration").
+x-crw-build: &crw-build
+  context: "https://github.com/fastcrw/crw.git#v0.52.0"
+  args:
+    CARGO_PKGS: "-p crw-server --features cdp,impersonated,camoufox"
+
+services:
+  gluetun:
+    <<: *gluetun
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-gluetun"
+    env_file: [./secrets/gluetun-a.env]
+    environment:
+      # The project network, so the published port's replies and gluetun-b's
+      # proxy stay reachable outside the tunnel.
+      FIREWALL_OUTBOUND_SUBNETS: "${PROJECT_SUBNET:?set PROJECT_SUBNET}"
+    ports:
+      - "${BILATU_PUBLISH:-127.0.0.1:8080}:8080"
+    networks:
+      default:
+        ipv4_address: "${A_ADDRESS:?set A_ADDRESS}"
+
+  gluetun-b:
+    <<: *gluetun
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-gluetun-b"
+    env_file: [./secrets/gluetun-b.env]
+    environment:
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      HTTPPROXY_STEALTH: "on"
+    networks:
+      default:
+        ipv4_address: "${B_ADDRESS:?set B_ADDRESS}"
+
+  bilatu:
+    <<: *in-gluetun
+    image: "${BILATU_IMAGE:-bilatu:local}"
+    build: {context: .., dockerfile: Containerfile}
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-bilatu"
+    user: "${PANEL_USER:-1000:1000}"
+    environment:
+      BILATU_CONFIG: /config/bilatu.toml
+    volumes:
+      - ./bilatu.gluetun.toml:/config/bilatu.toml:ro
+      - ./secrets/bilatu-tokens:/run/secrets/bilatu-tokens:ro
+      - ./secrets/camofox-key:/run/secrets/camofox-key:ro
+      - ./state/bilatu:/data
+
+  degoog:
+    <<: *in-gluetun
+    image: ghcr.io/degoog-org/degoog:1.2.0@sha256:c3a975a2c512300aae942b2d8713be643e457dabf2475adf187536a4a6c6b3dd
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-degoog"
+    user: "${PANEL_USER:-1000:1000}"
+    entrypoint: [bun, run, src/server/index.ts]   # as in compose.yaml
+    environment:
+      HOME: /tmp
+    env_file: [./secrets/degoog.env]
+    volumes:
+      - ./state/degoog:/app/data
+
+  degoog-setup:
+    <<: *in-gluetun
+    image: "${BILATU_IMAGE:-bilatu:local}"
+    build: {context: .., dockerfile: Containerfile}
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-degoog-setup"
+    user: "${PANEL_USER:-1000:1000}"
+    restart: on-failure:5
+    entrypoint: [python, /setup/degoog-setup.py]
+    environment:
+      DEGOOG_ENGINES: "${DEGOOG_ENGINES:-duckduckgo,startpage,wikipedia,brave}"
+    # The password as Degoog gets it: Compose reads the file as the host user, so a
+    # 0600 file works under rootless Podman, where a bind mount would be read as
+    # container uid 1000 (a subuid) and refused.
+    env_file: [./secrets/degoog.env]
+    depends_on:
+      gluetun:
+        condition: service_healthy
+      degoog:
+        condition: service_started
+    volumes:
+      - ./degoog-setup.py:/setup/degoog-setup.py:ro
+
+  crw:
+    <<: *in-gluetun
+    image: "${CRW_IMAGE:-bilatu-crw:0.52.0}"
+    build: *crw-build
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-crw"
+    command: [crw-server]
+    environment:
+      CRW_CONFIG: /config/crw-a.toml
+    env_file: [./secrets/camofox.env]
+    volumes:
+      - ./crw-a.toml:/config/crw-a.toml:ro
+
+  lightpanda:
+    <<: *in-gluetun
+    image: docker.io/lightpanda/browser:1.0.6@sha256:5155055fcc17f274052b39b434eb34857fb6874bc5883ddce229168becbb0910
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-lightpanda"
+    command: [/bin/lightpanda, serve, --host, 127.0.0.1, --port, "9222"]
+
+  # camofox-browser with its API key required on every route but /health
+  # (deploy/camofox); crw and Bilatu send it.
+  camofox:
+    <<: *in-gluetun
+    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.1}"
+    build: {context: ./camofox, dockerfile: Containerfile}
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-camofox"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      HOME: /tmp/home
+      CAMOFOX_HOST: 127.0.0.1
+      CAMOFOX_PORT: "9377"
+      CAMOFOX_AUTH_MODE: required
+      CAMOFOX_HEADLESS: "true"
+    env_file: [./secrets/camofox.env]
+
+  # Lane a's trawl: no proxy, every tier through gluetun.
+  trawl:
+    <<: *in-gluetun
+    image: ghcr.io/germondai/trawl:1.13.0@sha256:00a6f2e8f8c566b437ce78f2df3ee0d29f01ba10a88df7e80474101e33969562
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-trawl"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      PORT: "8191"
+      SESSION_CACHE_DRIVER: memory
+      HOME: /tmp/home
+      METRICS_DB_PATH: /tmp/trawl.sqlite
+      # Firefox's update checks and media-plugin downloads, off.
+      USER_PREFS: '{"app.update.disabledForTesting": true, "app.update.url": "", "media.gmp-manager.updateEnabled": false, "media.gmp-manager.url": "", "media.gmp-gmpopenh264.enabled": false, "media.gmp-gmpopenh264.autoupdate": false, "media.gmp-widevinecdm.enabled": false, "media.gmp-widevinecdm.autoupdate": false, "media.eme.enabled": false}'
+      BROWSER_POOL_SIZE: "2"
+
+  # Lane b's trawl: starts at tier 4, so every page goes through the proxy it is
+  # handed or is refused (see compose.yaml).
+  trawl-b:
+    <<: *in-gluetun
+    image: ghcr.io/germondai/trawl:1.13.0@sha256:00a6f2e8f8c566b437ce78f2df3ee0d29f01ba10a88df7e80474101e33969562
+    container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-trawl-b"
+    read_only: false
+    shm_size: "1g"
+    environment:
+      PORT: "8192"
+      SCRAPE_MIN_TIER: "4"
+      SESSION_CACHE_DRIVER: memory
+      HOME: /tmp/home
+      METRICS_DB_PATH: /tmp/trawl.sqlite
+      # Firefox's update checks and media-plugin downloads, off.
+      USER_PREFS: '{"app.update.disabledForTesting": true, "app.update.url": "", "media.gmp-manager.updateEnabled": false, "media.gmp-manager.url": "", "media.gmp-gmpopenh264.enabled": false, "media.gmp-gmpopenh264.autoupdate": false, "media.gmp-widevinecdm.enabled": false, "media.gmp-widevinecdm.autoupdate": false, "media.eme.enabled": false}'
+      BROWSER_POOL_SIZE: "1"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${PROJECT_SUBNET:?set PROJECT_SUBNET}"

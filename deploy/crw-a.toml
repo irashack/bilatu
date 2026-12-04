@@ -1,0 +1,21 @@
+# Lane a's crw: the whole ladder, Camoufox included (camofox-browser beside it).
+[server]
+host = "127.0.0.1"
+port = 3000
+rate_limit_rps = 0
+[request]
+deadline_ms_default = 60000
+[renderer]
+mode = "auto"
+pool_size = 2
+camoufox_timeout_ms = 45000
+camoufox_challenge_wait_ms = 20000
+[renderer.lightpanda]
+ws_url = "ws://127.0.0.1:9222/"
+[renderer.camoufox]
+base_url = "http://127.0.0.1:9377"
+include_in_auto = true
+[crawler]
+max_concurrency = 2
+requests_per_second = 2.0
+respect_robots_txt = true

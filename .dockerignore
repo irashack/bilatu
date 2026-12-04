@@ -1,0 +1,10 @@
+.git
+.github
+**/__pycache__
+*.egg-info
+.pytest_cache
+tests
+.claude
+# The stack: secrets and state directories a container user owns, which a builder
+# can't read, and nothing the image needs.
+deploy

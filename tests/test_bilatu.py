@@ -1,0 +1,414 @@
+import base64
+import json
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from bilatu import server
+from bilatu.backends import looks_blocked, sniff_type
+from bilatu.config import Config, Lane
+from bilatu.fetcher import Fetcher
+from bilatu.guard import TargetRefused, check_target, site_of
+
+RSS = '<?xml version="1.0"?><rss version="2.0"><channel><title>News</title></channel></rss>'
+
+
+def cfg(**kw):
+    base = dict(lanes=(Lane("pia", "http://pia-crw", "http://pia-trawl"),
+                       Lane("nord", "http://nord-crw", "http://nord-trawl")),
+                degoog="http://degoog", camofox="http://camofox", per_domain_interval=0,
+                allow_private_targets=True, ladder="lane-first")
+    base.update(kw)
+    return Config(**base)
+
+
+def transport(routes, calls):
+    """routes: {(host, path): callable(request) -> httpx.Response}"""
+    def handle(request: httpx.Request):
+        calls.append((request.url.host, request.url.path))
+        fn = routes.get((request.url.host, request.url.path))
+        if fn is None:
+            return httpx.Response(404, json={"error": "no route"})
+        return fn(request)
+    return httpx.MockTransport(handle)
+
+
+def crw_ok(md="# Hello world\n" + "text " * 100, raw=RSS):
+    def fn(req):
+        body = json.loads(req.content)
+        data = {"metadata": {"statusCode": 200, "renderedWith": "http"}}
+        data["rawHtml" if "rawHtml" in body["formats"] else "markdown"] = raw if "rawHtml" in body["formats"] else md
+        return httpx.Response(200, json={"success": True, "data": data})
+    return fn
+
+
+def crw_blocked(req):
+    return httpx.Response(403, json={"success": False, "error": "Blocked by anti-bot (cloudflare)",
+                                     "data": {"metadata": {"statusCode": 403}}})
+
+
+def trawl_ok(req):
+    return httpx.Response(200, json={"html": "<html><body><p>" + "words " * 200 + "</p></body></html>",
+                                     "status": 200, "tier": 3})
+
+
+def trawl_fail(req):
+    return httpx.Response(500, json={"error": "All tiers exhausted via http://user:secret@10.0.0.1:1080"})
+
+
+async def test_crw_first():
+    calls = []
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): crw_ok()}, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch("https://example.org/a")
+    assert page.ok and page.via == "pia/crw/http" and calls == [("pia-crw", "/v1/scrape")]
+
+
+async def test_trawl_then_next_lane_and_memory(tmp_path):
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("pia-trawl", "/scrape"): trawl_fail,
+              ("nord-crw", "/v1/scrape"): crw_ok()}
+    state = tmp_path / "state.json"
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(state_file=str(state)), c)
+        page = await f.fetch("https://news.example.org/feed", raw=True)
+        assert page.ok and page.via.startswith("nord/") and page.raw == RSS
+        assert [t.split(":")[0] for t in page.tried] == ["pia/crw", "pia/trawl", "nord/crw"]
+        assert "secret" not in json.dumps(page.tried)
+        assert json.loads(state.read_text()) == {"lanes": {"example.org": "nord"}}
+        calls.clear()
+        await f.fetch("https://example.org/other", raw=True)
+        assert calls[0] == ("nord-crw", "/v1/scrape")      # the remembered lane goes first
+    assert Fetcher(cfg(state_file=str(state)), None).memory == {"example.org": "nord"}
+
+
+async def test_cache_and_fresh():
+    calls = []
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): crw_ok()}, calls)) as c:
+        f = Fetcher(cfg(), c)
+        await f.fetch("https://example.org/a")
+        await f.fetch("https://example.org/a")
+        assert len(calls) == 1
+        await f.fetch("https://example.org/a", fresh=True)
+        assert len(calls) == 2
+
+
+async def test_all_lanes_refuse():
+    calls = []
+    routes = {(h, p): fn for h in ("pia-crw", "nord-crw") for p, fn in [("/v1/scrape", crw_blocked)]}
+    routes.update({(h, "/scrape"): trawl_fail for h in ("pia-trawl", "nord-trawl")})
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch("https://walled.example/")
+    assert not page.ok and page.blocked and len(page.tried) == 4
+
+
+async def test_private_targets_refused():
+    with pytest.raises(TargetRefused):
+        await check_target("http://127.0.0.1:8080/", allow_private=False)
+    with pytest.raises(TargetRefused):
+        await check_target("http://10.1.2.3/", allow_private=False)
+    with pytest.raises(TargetRefused):
+        await check_target("file:///etc/passwd", allow_private=False)
+
+
+def test_helpers():
+    assert site_of("https://www.bbc.co.uk/news") == "bbc.co.uk"
+    assert site_of("https://religionnews.com/feed/") == "religionnews.com"
+    assert sniff_type(RSS).startswith("application/rss+xml")
+    assert sniff_type("<html>").startswith("text/html")
+    assert looks_blocked(200, "Just a moment...") and not looks_blocked(200, "Just a moment " + "x" * 7000)
+    assert looks_blocked(200, "", "Blocked by anti-bot (datadome)")
+
+
+def make_client(tmp_path, monkeypatch, routes, tokens=True):
+    tok = tmp_path / "tokens"
+    tok.write_text("miniflux:tok-123\n")
+    c = cfg(tokens_file=str(tok) if tokens else None)
+    real = httpx.AsyncClient
+    calls = []
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **kw: real(transport=transport(routes, calls), **{k: v for k, v in kw.items() if k != "transport"}))
+    return TestClient(server.asgi_app(c))
+
+
+def test_rest_raw_auth_and_type(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, {("pia-crw", "/v1/scrape"): crw_ok()}) as client:
+        assert client.get("/healthz").json()["lanes"] == ["pia", "nord"]
+        assert client.get("/v1/raw", params={"url": "https://example.org/feed"}).status_code == 401
+        basic = base64.b64encode(b"miniflux:tok-123").decode()
+        r = client.get("/v1/raw", params={"url": "https://example.org/feed"}, headers={"Authorization": f"Basic {basic}"})
+        assert r.status_code == 200 and r.text == RSS
+        assert r.headers["content-type"].startswith("application/rss+xml") and r.headers["x-bilatu-via"] == "pia/crw/http"
+        r = client.get("/v1/fetch", params={"url": "https://example.org/a"}, headers={"Authorization": "Bearer tok-123"})
+        assert r.json()["ok"] and r.json()["markdown"].startswith("# Hello")
+
+
+def test_rest_search(tmp_path, monkeypatch):
+    def degoog(req):
+        assert req.url.params["q"] == "hedgehog"
+        return httpx.Response(200, json={"results": [{"title": "Hedgehog", "url": "https://en.wikipedia.org/wiki/Hedgehog",
+                                                       "snippet": "spiny", "sources": ["Bing"]}]})
+    with make_client(tmp_path, monkeypatch, {("degoog", "/api/search"): degoog}, tokens=False) as client:
+        r = client.get("/v1/search", params={"q": "hedgehog"})
+        assert r.json()["results"][0]["engines"] == ["Bing"]
+
+
+def test_empty_search_is_not_cached_and_fresh_skips_the_cache(tmp_path, monkeypatch):
+    answers = [[], [{"title": "Hedgehog", "url": "https://en.wikipedia.org/wiki/Hedgehog", "snippet": "spiny"}],
+               [{"title": "Hog", "url": "https://hog.example/", "snippet": "new"}]]
+    seen = []
+
+    def degoog(req):
+        seen.append(1)
+        return httpx.Response(200, json={"results": answers[len(seen) - 1]})
+    with make_client(tmp_path, monkeypatch, {("degoog", "/api/search"): degoog}, tokens=False) as client:
+        assert client.get("/v1/search", params={"q": "hedgehog"}).json()["results"] == []
+        r = client.get("/v1/search", params={"q": "hedgehog"})          # the empty answer was not kept
+        assert r.json()["results"][0]["title"] == "Hedgehog" and len(seen) == 2
+        client.get("/v1/search", params={"q": "hedgehog"})
+        assert len(seen) == 2                                            # a real answer is cached
+        r = client.get("/v1/search", params={"q": "hedgehog", "fresh": "1"})
+        assert r.json()["results"][0]["title"] == "Hog" and len(seen) == 3
+
+
+async def test_mcp_tools_listed():
+    mcp, _ = server.build(cfg())
+    names = {t.name for t in await mcp.list_tools()}
+    assert {"search", "fetch", "crawl", "map_site", "browse_open", "browse_act", "browse_snapshot",
+            "browse_screenshot", "browse_close"} <= names
+
+
+async def test_redirect_to_private_address_refused():
+    """A backend that followed a redirect to a private address: refused, and no other lane asked."""
+    calls = []
+
+    def trawl_landed_inside(req):
+        return httpx.Response(200, json={"url": "http://127.0.0.1:9377/health", "html": "{\"ok\":true}" * 50,
+                                         "statusCode": 200, "tier": 1})
+    routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("pia-trawl", "/scrape"): trawl_landed_inside,
+              ("nord-crw", "/v1/scrape"): crw_ok()}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(allow_private_targets=False), c)
+        with pytest.raises(TargetRefused, match="127.0.0.1"):
+            await f.fetch("https://93.184.215.14/redirect")
+    assert ("nord-crw", "/v1/scrape") not in calls
+
+
+async def test_public_landing_passes():
+    calls = []
+
+    def trawl_landed_public(req):
+        return httpx.Response(200, json={"url": "https://93.184.215.15/after", "html": "<p>" + "w " * 300 + "</p>",
+                                         "statusCode": 200, "tier": 1})
+    routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("pia-trawl", "/scrape"): trawl_landed_public}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(allow_private_targets=False), c).fetch("https://93.184.215.14/redirect")
+    assert page.ok and page.landed == "https://93.184.215.15/after"
+
+
+def test_browse_snapshot_refuses_private_landing(tmp_path, monkeypatch):
+    """A tab the browser was led to a private address: closed, its snapshot not returned."""
+    calls = []
+    routes = {
+        ("camofox", "/tabs/t1/snapshot"): lambda r: httpx.Response(
+            200, json={"url": "http://10.129.0.1/healthz", "snapshot": "- text: secret"}),
+        ("camofox", "/tabs/t1"): lambda r: httpx.Response(200, json={}),
+    }
+    mcp, state = server.build(cfg(allow_private_targets=False))
+    state.client = httpx.AsyncClient(transport=transport(routes, calls))
+    import asyncio
+    tool = asyncio.run(mcp.list_tools())
+    assert any(t.name == "browse_snapshot" for t in tool)
+    with pytest.raises(Exception) as err:
+        asyncio.run(mcp.call_tool("browse_snapshot", {"tab_id": "t1"}))
+    cause = err.value
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+    assert isinstance(cause, TargetRefused) and "non-public" in str(cause)
+    assert "non-public" in str(err.value)       # the MCP client reads the reason too
+    assert ("camofox", "/tabs/t1") in calls     # the tab was closed
+
+
+def test_camofox_key_sent_on_every_call(tmp_path):
+    """camofox-browser runs with its API key required on every route."""
+    (tmp_path / "key").write_text("cfx-key\n")
+    seen = []
+
+    def ok(r):
+        seen.append((r.method, r.url.path, r.headers.get("authorization")))
+        if r.url.path.endswith("/snapshot"):
+            return httpx.Response(200, json={"url": "https://example.com/", "snapshot": "- text: hi"})
+        if r.url.path.endswith("/screenshot"):
+            return httpx.Response(200, content=b"\x89PNG")
+        return httpx.Response(200, json={"tabId": "t1"})
+    routes = {("camofox", p): ok for p in ("/tabs", "/tabs/t1/wait", "/tabs/t1/snapshot", "/tabs/t1/click",
+                                            "/tabs/t1/screenshot", "/tabs/t1")}
+    mcp, state = server.build(cfg(camofox_key_file=str(tmp_path / "key")))
+    state.client = httpx.AsyncClient(transport=transport(routes, []))
+    import asyncio
+    for name, args in (("browse_open", {"url": "https://example.com/"}),
+                       ("browse_act", {"tab_id": "t1", "action": "click", "ref": "e1"}),
+                       ("browse_screenshot", {"tab_id": "t1"}), ("browse_close", {"tab_id": "t1"})):
+        asyncio.run(mcp.call_tool(name, args))
+    assert {m for m, _, _ in seen} == {"GET", "POST", "DELETE"}
+    assert all(auth == "Bearer cfx-key" for _, _, auth in seen), seen
+
+
+# --- an empty page that reports success is a failure ---------------
+
+from bilatu.backends import judge  # noqa: E402
+
+EXAMPLE = ("# Example Domain\n\nThis domain is for use in illustrative examples in documents. You may "
+           "use this domain in literature without prior coordination or asking for permission.\n\n"
+           "[More information...](https://www.iana.org/domains/example)")
+CF_CHALLENGE = ("<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>"
+                "<div id=\"challenge-body\"><noscript>Enable JavaScript and cookies to continue</noscript></div>"
+                "<script>window._cf_chl_opt={cvId:'3'};</script></body></html>")
+BEACON_PAGE = ("<!doctype html><html><head><title>A real article</title></head><body><article>"
+               + "<p>Hedgehogs are spiny mammals of the subfamily Erinaceinae. </p>" * 40
+               + "</article><script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></body></html>")
+
+
+def test_judge():
+    assert judge(200, "").startswith("empty page")
+    assert judge(200, "   \n ").startswith("empty page")
+    assert judge(200, "Loading...").startswith("empty page")
+    assert judge(200, "[](https://x.example/very/long/link/that/is/not/text) ![](https://x.example/i.png)").startswith("empty page")
+    assert "JavaScript" in judge(200, "# App\n\nYou need to enable JavaScript to run this app. " + "Menu Home About " * 3)
+    assert judge(200, CF_CHALLENGE, raw_mode=True).startswith("challenge page")
+    assert judge(200, "Just a moment...\n\nChecking your browser before accessing the site.").startswith("challenge page")
+    assert judge(200, "Vercel Security Checkpoint\n\nWe're verifying your browser. " * 2).startswith("challenge page")
+    assert judge(200, EXAMPLE) == ""                                        # short but real
+    assert judge(200, BEACON_PAGE, raw_mode=True) == ""                     # a real page with the wall's beacon
+    assert judge(200, RSS, raw_mode=True) == ""                             # a feed is content however short
+    assert judge(200, '{"ok": true}', raw_mode=True) == ""
+    assert judge(200, "User-agent: *", raw_mode=True) == ""
+    assert judge(200, "short text", min_chars=5) == ""
+    # Data is content however short, judged by its declared type or by parsing
+    assert judge(200, '{"ip": "203.0.113.7"}') == ""                        # markdown mode, no type
+    assert judge(200, "ip: 203.0.113.7", content_type="application/json; charset=utf-8") == ""
+    assert judge(200, "<ok/>", content_type="application/xml") == ""
+    assert judge(200, "Loading...", content_type="text/html; charset=utf-8").startswith("empty page")
+    assert judge(200, "{not json").startswith("empty page")
+    chrome_text = ('<html><head><meta name="color-scheme" content="light dark"></head><body>'
+                   '<pre style="word-wrap: break-word; white-space: pre-wrap;">203.0.113.7</pre></body></html>')
+    assert judge(200, "203.0.113.7", html=chrome_text) == ""                 # trawl: a browser's text view
+    assert judge(200, chrome_text, raw_mode=True) == ""
+    assert judge(200, "", html="<html><body><pre></pre></body></html>").startswith("empty page")
+
+
+async def test_short_json_page_is_content():
+    def fn(req):
+        return httpx.Response(200, json={"success": True, "data": {
+            "markdown": '{"ip": "203.0.113.7"}', "contentType": "application/json",
+            "metadata": {"statusCode": 200, "renderedWith": "http"}}})
+    calls = []
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): fn}, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch("https://ip.example/json")
+        assert page.ok and page.via.startswith("pia/crw") and page.content_type == "application/json"
+
+
+def crw_md(md):
+    def fn(req):
+        return httpx.Response(200, json={"success": True, "data": {"markdown": md,
+                                         "metadata": {"statusCode": 200, "renderedWith": "http"}}})
+    return fn
+
+
+def crw_raw(html):
+    def fn(req):
+        return httpx.Response(200, json={"success": True, "data": {"rawHtml": html,
+                                         "metadata": {"statusCode": 200, "renderedWith": "http"}}})
+    return fn
+
+
+async def test_empty_page_tries_next_tool_and_is_not_cached():
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_md("Loading..."), ("pia-trawl", "/scrape"): trawl_ok}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(), c)
+        page = await f.fetch("https://spa.example/app")
+        assert page.ok and page.via.startswith("pia/trawl")
+        assert page.tried[0].startswith("pia/crw: empty page (200")
+        calls.clear()
+        await f.fetch("https://spa.example/app")
+        assert calls == []                                  # the good page is cached
+
+
+async def test_challenge_with_200_goes_to_next_lane():
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_raw(CF_CHALLENGE),
+              ("pia-trawl", "/scrape"): lambda r: httpx.Response(200, json={"html": CF_CHALLENGE, "status": 200}),
+              ("nord-crw", "/v1/scrape"): crw_raw(BEACON_PAGE)}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch("https://walled.example/story", raw=True)
+    assert page.ok and page.via.startswith("nord/") and page.raw == BEACON_PAGE
+    assert all(t.split(": ", 1)[1].startswith(("challenge page", "blocked")) for t in page.tried[:2]), page.tried
+
+
+async def test_every_lane_empty_is_blocked_and_not_cached(tmp_path):
+    calls = []
+    routes = {(h, "/v1/scrape"): crw_md("") for h in ("pia-crw", "nord-crw")}
+    routes.update({(h, "/scrape"): (lambda r: httpx.Response(200, json={"html": "<html><body> </body></html>",
+                                                                          "status": 200})) for h in ("pia-trawl", "nord-trawl")})
+    state = tmp_path / "state.json"
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(state_file=str(state)), c)
+        page = await f.fetch("https://blank.example/")
+        assert not page.ok and page.blocked and page.error.startswith("empty page") and len(page.tried) == 4
+        assert not state.exists()                           # no lane is remembered for an empty page
+        calls.clear()
+        await f.fetch("https://blank.example/")
+        assert len(calls) == 4                              # nothing was cached
+
+
+def test_rest_fetch_empty_is_502(tmp_path, monkeypatch):
+    routes = {(h, "/v1/scrape"): crw_md("Loading...") for h in ("pia-crw", "nord-crw")}
+    routes.update({(h, "/scrape"): trawl_fail for h in ("pia-trawl", "nord-trawl")})
+    with make_client(tmp_path, monkeypatch, routes, tokens=False) as client:
+        r = client.get("/v1/fetch", params={"url": "https://spa.example/"})
+    assert r.status_code == 502 and r.json()["blocked"] and r.json()["tried"][0].startswith("pia/crw: empty page")
+
+
+async def test_fetch_deadline_stops_the_ladder():
+    """A lane that never answers: the fetch stops at fetch_deadline with a refusal that says so,
+    and the site's turn is free again afterwards (g2.com hung for 240 s)."""
+    import asyncio
+
+    class Slow(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.calls = []
+
+        async def handle_async_request(self, request):
+            self.calls.append(request.url.host)
+            if request.url.host == "pia-crw":
+                return httpx.Response(200, json={"success": True, "data": {
+                    "markdown": "Loading...", "metadata": {"statusCode": 200}}})
+            await asyncio.sleep(30)
+            raise AssertionError("not reached")
+
+    t = Slow()
+    async with httpx.AsyncClient(transport=t) as c:
+        f = Fetcher(cfg(fetch_deadline=0.3), c)
+        page = await f.fetch("https://slow.example/")
+        assert not page.ok and page.error == "ran out of time after 0.3 s"
+        assert page.tried[0].startswith("pia/crw: empty page") and page.tried[-1].startswith("pia/trawl: out of time")
+        # The site's turn was released: a second fetch starts at once and also ends on time.
+        started = asyncio.get_running_loop().time()
+        await f.fetch("https://slow.example/other")
+        assert asyncio.get_running_loop().time() - started < 1.0
+
+
+async def test_fetch_deadline_counts_the_wait_for_the_site():
+    f = Fetcher(cfg(fetch_deadline=0.2), None)
+    turn = await f.pacer("busy.example")          # another request holds the site's turn
+    page = await f.fetch("https://busy.example/")
+    assert page.tried == ["waiting for another request to busy.example: out of time (0.2 s for the whole fetch)"]
+    async with turn:
+        pass
+    # A deadline that fires during the interval sleep gives the turn back.
+    f2 = Fetcher(cfg(per_domain_interval=5, fetch_deadline=0.2), None)
+    import time
+    f2.pacer._last["paced.example"] = time.monotonic()
+    await f2.fetch("https://paced.example/")
+    assert not f2.pacer._locks["paced.example"].locked()

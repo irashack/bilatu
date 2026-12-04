@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+# The stack's local files (deploy/README.md): settings, secrets, tunnels, state.
+deploy/.env
+deploy/secrets/
+deploy/exit-*/
+deploy/state/
+deploy/ci/tokens

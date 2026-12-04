@@ -1,0 +1,7 @@
+# camofox-browser with its API key required on every route: upstream's
+# image, plus a preload that checks the key in front of the routes 2.5.0 leaves open (GET /tabs,
+# snapshots, screenshots, downloads). Built and pushed as ghcr.io/irashack/bilatu-camofox by
+# .github/workflows/camofox.yml.
+FROM ghcr.io/redf0x1/camofox-browser:2.5.0@sha256:67deca31475c4e26b0ce9a33090b02cbaeb8624c8a5f5b1fdebcb45c77a29355
+COPY auth-everywhere.cjs /opt/bilatu/auth-everywhere.cjs
+ENV NODE_OPTIONS="--require /opt/bilatu/auth-everywhere.cjs"

@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  # Pull requests, and main once merged: a push to any branch would run a pull
+  # request's commits twice.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to a pull request cancels its older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/src:ro" -w /tmp \
+            docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 \
+            sh -ec 'cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q'
+      - name: Image builds
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          tar --exclude-from=.containerignore -cf - . | docker build -q -f Containerfile -t "bilatu-ci:$SHA" - >/dev/null
+          docker run --rm "bilatu-ci:$SHA" --version
+          # The baked-in reranker model loads and ranks the right passage first.
+          docker run --rm "bilatu-ci:$SHA" rerank-check
+          # onnxruntime's Microsoft telemetry is off in the image.
+          test "$(docker run --rm --entrypoint printenv "bilatu-ci:$SHA" ORT_DISABLE_TELEMETRY)" = 1
+          docker rmi -f "bilatu-ci:$SHA" >/dev/null

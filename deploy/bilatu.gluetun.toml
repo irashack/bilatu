@@ -1,0 +1,17 @@
+# Bilatu on gluetun: everything is on 127.0.0.1 in gluetun's namespace.
+degoog = "http://127.0.0.1:4444"
+camofox = "http://127.0.0.1:9377"
+camofox_key_file = "/run/secrets/camofox-key"
+state_file = "/data/state.json"
+tokens_file = "/run/secrets/bilatu-tokens"
+rerank = true
+
+[[lanes]]
+name = "a"                       # gluetun: the whole ladder
+crw = "http://127.0.0.1:3000"
+trawl = "http://127.0.0.1:8191"
+
+[[lanes]]
+name = "b"                       # gluetun-b's HTTP proxy (B_ADDRESS in .env)
+trawl = "http://127.0.0.1:8192"  # trawl-b (SCRAPE_MIN_TIER=4)
+proxy = "http://172.31.250.11:8888"

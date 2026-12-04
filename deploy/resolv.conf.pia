@@ -1,0 +1,3 @@
+# PIA's resolvers, reached through the tunnel. Copy to exit-*/resolv.conf.
+nameserver 10.0.0.243
+nameserver 10.0.0.242

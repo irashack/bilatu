@@ -1,0 +1,151 @@
+"""Configuration: one TOML file (BILATU_CONFIG), secrets only by file path."""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+
+@dataclass(frozen=True)
+class Lane:
+    """One way out to the internet: a crw and/or a trawl whose traffic leaves through one exit.
+    Lanes are tried in the order they are listed.
+
+    A lane can also be an HTTP or SOCKS proxy (`proxy`), such as a Molebridge proxy, gluetun's
+    HTTP proxy or any other: trawl is handed it per request. With a Molebridge proxy, `location`
+    picks where the connection leaves (`se`, `se-got`, `any`) and `session_per_site` keeps one
+    server per site (the username `<location>.s_<hash of the site>`). The lane's crw, if any, is
+    one whose own configuration sends it through the same proxy: crw refuses a private proxy
+    handed to it per request."""
+
+    name: str
+    crw: str | None = None
+    trawl: str | None = None
+    # The proxy, without a password: socks5h://host:1080 (names resolve at the far end) or
+    # http://host:8888. A user name in the URL is kept as it is.
+    proxy: str | None = None
+    # A file holding the proxy's password (Molebridge: secrets/proxy/password).
+    proxy_password_file: str | None = None
+    # Molebridge proxy username: where the connection leaves. Unset with a password: "any".
+    location: str | None = None
+    session_per_site: bool = False
+    # Older form: a file holding the whole proxy URL, password included.
+    trawl_proxy_file: str | None = None
+
+    def __post_init__(self):
+        if not self.crw and not self.trawl:
+            raise ValueError(f"bilatu: lane {self.name!r} names neither crw nor trawl")
+        if self.proxy and self.trawl_proxy_file:
+            raise ValueError(f"bilatu: lane {self.name!r} sets both proxy and trawl_proxy_file")
+        if self.proxy:
+            parts = urlsplit(self.proxy)
+            if parts.scheme not in ("http", "https", "socks5", "socks5h") or not parts.hostname:
+                raise ValueError(f"bilatu: lane {self.name!r}: proxy must be an http(s):// or socks5(h):// URL with a host")
+            if parts.password:
+                raise ValueError(f"bilatu: lane {self.name!r}: put the proxy's password in proxy_password_file, not the URL")
+        if self.location and not re.fullmatch(r"[a-z0-9_-]{1,63}", self.location):
+            raise ValueError(f"bilatu: lane {self.name!r}: location is 1-63 of a-z, 0-9, _ and -")
+
+    def trawl_proxy(self, site: str = "") -> str | None:
+        """The proxy URL trawl is handed for one request to `site`, credentials included.
+
+        trawl can't log in to a SOCKS proxy, so a SOCKS proxy with credentials is handed to it in
+        its HTTP CONNECT form at the same address (http://); a Molebridge proxy serves both on one
+        port. A SOCKS-only proxy that wants a password needs an HTTP proxy for trawl instead."""
+        if self.trawl_proxy_file:
+            return Path(self.trawl_proxy_file).read_text().strip() or None
+        if not self.proxy:
+            return None
+        parts = urlsplit(self.proxy)
+        password = Path(self.proxy_password_file).read_text().strip() if self.proxy_password_file else ""
+        user = unquote(parts.username) if parts.username else ""
+        if not user and (self.location or self.session_per_site or password):
+            user = self.location or "any"
+            if self.session_per_site and site:
+                user += ".s_" + hashlib.sha256(site.encode()).hexdigest()[:12]
+        if not user and not password:
+            return self.proxy
+        auth = quote(user, safe="") + (":" + quote(password, safe="") if password else "")
+        host = parts.netloc.rsplit("@", 1)[-1]
+        scheme = "http" if parts.scheme.startswith("socks") else parts.scheme
+        return urlunsplit((scheme, f"{auth}@{host}", parts.path, "", ""))
+
+
+@dataclass(frozen=True)
+class Config:
+    lanes: tuple[Lane, ...]
+    degoog: str | None = None
+    # A SearXNG (or Degoog in its SearXNG mode) JSON search API. With degoog set too, it is the
+    # fallback when Degoog fails or finds nothing.
+    searxng: str | None = None
+    camofox: str | None = None
+    # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
+    camofox_key_file: str | None = None
+    # Seconds between two requests to one site, across all lanes and callers.
+    per_domain_interval: float = 2.0
+    fetch_cache_ttl: float = 900.0
+    # Seconds one fetch may take in all, waiting for its turn at the site included. When it runs
+    # out, the ladder stops and the answer is a refusal whose `tried` says so.
+    fetch_deadline: float = 90.0
+    # The order tools are tried in. "crw-first": every lane's crw (fast, light) before any
+    # trawl (slow, a browser), so a slow trawl can't keep the other lanes from their turn.
+    # "lane-first": crw then trawl on one lane before the next lane.
+    ladder: str = "crw-first"
+    # Seconds one step may take before the next step gets its turn (within fetch_deadline).
+    crw_timeout: float = 40.0
+    trawl_timeout: float = 45.0
+    search_cache_ttl: float = 600.0
+    cache_entries: int = 2000
+    # Where the per-domain lane memory survives restarts (empty: memory only).
+    state_file: str | None = None
+    # name:token lines; unset means no authentication (a local, single-user run).
+    tokens_file: str | None = None
+    # Refuse URLs that resolve to private, loopback or link-local addresses.
+    allow_private_targets: bool = False
+    max_chars: int = 60000
+    # A page with fewer readable characters than this is empty, whatever its status said.
+    min_content_chars: int = 64
+    # The local reranker (bilatu[rerank], a cross-encoder model directory). Off: the search
+    # backend's order. On but missing, slow or failing: the backend's order too.
+    rerank: bool = False
+    rerank_model: str = "/opt/bilatu/models/ms-marco-MiniLM-L6-v2"
+    rerank_timeout: float = 3.0
+    # How many search results the reranker sees; the best `limit` of them are returned.
+    rerank_candidates: int = 20
+    extra: dict = field(default_factory=dict)
+
+    def camofox_key(self) -> str | None:
+        if not self.camofox_key_file:
+            return None
+        return Path(self.camofox_key_file).read_text().strip() or None
+
+
+def load(path: str | os.PathLike | None = None) -> Config:
+    path = path or os.environ.get("BILATU_CONFIG", "bilatu.toml")
+    data = tomllib.loads(Path(path).read_text())
+    lanes = tuple(Lane(**lane) for lane in data.pop("lanes", []))
+    if not lanes:
+        raise ValueError("bilatu: the config names no [[lanes]]")
+    names = [lane.name for lane in lanes]
+    if len(set(names)) != len(names):
+        raise ValueError("bilatu: lane names must be unique")
+    if data.get("ladder", "crw-first") not in ("crw-first", "lane-first"):
+        raise ValueError('bilatu: ladder is "crw-first" or "lane-first"')
+    # A trawl handed a proxy per request still opens pages without it in its cheaper tiers (its
+    # pool's shared browser context has none), so a proxy lane's trawl must be one that runs
+    # with SCRAPE_MIN_TIER=4 (every request through the proxy it is handed, or refused), and
+    # that trawl can't also serve a lane without a proxy.
+    direct = {lane.trawl.rstrip("/") for lane in lanes if lane.trawl and not (lane.proxy or lane.trawl_proxy_file)}
+    for lane in lanes:
+        if lane.trawl and (lane.proxy or lane.trawl_proxy_file) and lane.trawl.rstrip("/") in direct:
+            raise ValueError(f"bilatu: lane {lane.name!r} hands its proxy to the trawl a lane without a proxy "
+                             "uses; give proxy lanes their own trawl, run with SCRAPE_MIN_TIER=4")
+    known = {f for f in Config.__dataclass_fields__ if f not in ("lanes", "extra")}
+    unknown = set(data) - known
+    if unknown:
+        raise ValueError(f"bilatu: unknown config keys: {', '.join(sorted(unknown))}")
+    return Config(lanes=lanes, **data)

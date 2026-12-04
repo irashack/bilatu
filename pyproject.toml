@@ -1,0 +1,30 @@
+[project]
+name = "bilatu"
+version = "0.7.0"
+description = "Self-hosted search, fetch and browse for agents and apps: one REST and MCP server over VPN exits"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+  "mcp>=2.3,<3",
+  "httpx>=0.28,<1",
+  "starlette>=1.0,<2",
+  "uvicorn>=0.35,<1",
+]
+
+[project.optional-dependencies]
+# The local reranker (config `rerank = true`); the image installs it and bakes in a model.
+rerank = ["onnxruntime>=1.20", "tokenizers>=0.20", "numpy>=2"]
+test = ["pytest>=8", "pytest-asyncio>=0.24", "tavily-python>=0.8"]
+
+[project.scripts]
+bilatu = "bilatu.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

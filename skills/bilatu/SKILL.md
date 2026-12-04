@@ -1,0 +1,43 @@
+---
+name: bilatu
+description: Search the web, read pages and use a real browser through the Bilatu MCP server. Use for any web research, reading a URL, checking current facts or news, or a page that needs clicks; prefer it over guessing from memory.
+---
+
+# Web research with Bilatu
+
+Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` and the
+`browse_*` tools. Pick the lightest one that answers the question.
+
+## Which tool
+
+| Need | Tool |
+|---|---|
+| Find pages on a topic | `search` (8 results is usually enough; a second, rephrased query beats a longer list; `fresh: true` skips the cache when results look stale) |
+| Read a page you have the URL of | `fetch` |
+| Several pages of one site (docs, a changelog) | `map_site` to see what exists, then `fetch` the few you need; `crawl` only for a handful of pages in one go |
+| Log-in-free pages that need clicks, typing, a form or infinite scroll | `browse_open`, then `browse_act` with element refs from the snapshot; `browse_close` when done |
+| A chart, map or layout whose meaning is visual | `browse_screenshot` |
+
+## How to work
+
+- **Search, then read.** Snippets are leads, not sources. Fetch the two or three most promising
+  results before answering, and cite the URLs you actually read.
+- **Prefer primary sources:** official docs, the project's repository, the paper, the agency.
+- **When `fetch` says blocked**, every exit and tool was refused, or each returned only an empty
+  page, a "turn JavaScript on" shell or a bot challenge (those count as refusals too). Don't retry it. Try the same
+  content elsewhere: another outlet, the site's RSS feed or API, an archive copy, or `search` for
+  a quote from it. If the page really matters, tell the person, who can open it in their own
+  browser.
+- **Respect the site.** Don't fetch many pages of one site in a burst; Bilatu paces requests per
+  site, and a slower answer is better than a ban. Don't use the browser to log in, get past a
+  paywall or submit forms on someone's behalf unless the person asked for exactly that.
+- **Keep context small.** `fetch` returns up to `max_chars` (default 30000). Ask for less on long
+  pages you only need to skim, and summarize instead of quoting whole pages.
+- **Dates matter.** For anything current, check the page's date and say how fresh it is.
+
+## Outside MCP
+
+Code you write or configure (a script, LangChain, LibreChat, Open WebUI) can use Bilatu as if
+it were Tavily: base URL `http://<bilatu>:8080`, a Bilatu token as the API key, then Tavily's
+`search`, `extract`, `crawl` and `map`. `GET /v1/search?q=` and `GET /v1/fetch?url=` are the
+plain REST forms. Never put the token in a command line or a file you commit.

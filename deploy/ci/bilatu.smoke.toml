@@ -1,0 +1,8 @@
+tokens_file = "/run/secrets/bilatu-tokens"
+fetch_deadline = 120
+trawl_timeout = 110
+
+[[lanes]]
+name = "any-proxy"
+trawl = "http://trawl:8191"
+proxy = "http://proxy:8888"

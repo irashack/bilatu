@@ -1,0 +1,107 @@
+# camofox-browser with an API key required on every route except GET /health.
+# A camofox-v<upstream>-bilatu.<n> tag or dispatch publishes the tested amd64 image.
+name: camofox
+
+on:
+  push:
+    tags:
+      - 'camofox-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: image version, e.g. 2.5.0-bilatu.1
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: bilatu-camofox
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/irashack/bilatu-camofox
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test, build and push
+        env:
+          REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          case "$REF" in
+            refs/tags/camofox-v*) version=${REF#refs/tags/camofox-v} ;;
+            *) version="$INPUT_VERSION" ;;
+          esac
+          case "$version" in [0-9]*.[0-9]*.[0-9]*-bilatu.[0-9]*) ;; *) echo "bad version: $version" >&2; exit 1 ;; esac
+          upstream=${version%-bilatu.*}
+          grep -q "camofox-browser:$upstream@" deploy/camofox/Containerfile \
+            || { echo "deploy/camofox/Containerfile is not on camofox-browser $upstream" >&2; exit 1; }
+          digest_of() { { docker buildx imagetools inspect "$1" 2>/dev/null || true; } | awk '$1 == "Digest:" { print $2; exit }'; }
+          digest=$(digest_of "$IMAGE:$version")
+          if [ -n "$digest" ]; then
+            echo "$IMAGE:$version is already in the registry; not rebuilding"
+          else
+            work=$(mktemp -d)
+            name="bilatu-camofox-test-$$"
+            test_image="bilatu-camofox:test-$$"
+            cleanup() {
+              docker rm -f "$name" >/dev/null 2>&1 || true
+              docker rmi -f "$test_image" >/dev/null 2>&1 || true
+              rm -rf "$work"
+            }
+            trap cleanup EXIT
+
+            # The key check, on this host's platform, before anything is pushed. The key is a
+            # throwaway, handed over in an env file and a curl config on stdin, never argv.
+            head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$work/key"
+            printf 'CAMOFOX_API_KEY=%s\n' "$(cat "$work/key")" > "$work/test.env"
+            docker build --platform linux/amd64 -q -f deploy/camofox/Containerfile -t "$test_image" \
+              --label org.opencontainers.image.source=https://github.com/irashack/bilatu \
+              --label org.opencontainers.image.licenses=MIT \
+              --label org.opencontainers.image.version="$version" deploy/camofox >/dev/null
+            docker run -d --name "$name" -p 127.0.0.1::9377 --env-file "$work/test.env" \
+              -e CAMOFOX_HOST=0.0.0.0 -e CAMOFOX_PORT=9377 -e CAMOFOX_AUTH_MODE=required -e CAMOFOX_HEADLESS=true \
+              "$test_image" >/dev/null
+            port=$(docker port "$name" 9377/tcp | head -1 | sed 's/.*://')
+            for _ in $(seq 60); do
+              curl -sf "http://127.0.0.1:$port/health" >/dev/null && break
+              sleep 2
+            done
+            code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+            withkey() { printf 'header = "Authorization: Bearer %s"\n' "$1" | curl -s -K - -o /dev/null -w '%{http_code}' "$2"; }
+            base_url="http://127.0.0.1:$port"
+            h=$(code "$base_url/health")
+            open=$(code "$base_url/tabs?userId=x")
+            snap=$(code "$base_url/tabs/t1/snapshot?userId=x")
+            shot=$(code "$base_url/tabs/t1/screenshot?userId=x")
+            wrong=$(withkey not-the-key "$base_url/tabs?userId=x")
+            ok=$(withkey "$(cat "$work/key")" "$base_url/tabs?userId=x")
+            echo "health=$h tabs(no key)=$open snapshot(no key)=$snap screenshot(no key)=$shot tabs(wrong key)=$wrong tabs(key)=$ok"
+            docker logs "$name" 2>&1 | grep -q 'bilatu-auth. every route' \
+              || { docker logs "$name" 2>&1 | tail -30; echo "the key check did not load" >&2; exit 1; }
+            test "$h" = 200 && test "$open" = 403 && test "$snap" = 403 && test "$shot" = 403 \
+              && test "$wrong" = 403 && test "$ok" = 200 \
+              || { docker logs "$name" 2>&1 | tail -30; echo "camofox-browser's key check failed" >&2; exit 1; }
+
+            docker tag "$test_image" "$IMAGE:$version"
+            docker push -q "$IMAGE:$version" >/dev/null
+            digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$version" \
+              | sed -n "s|^$IMAGE@||p" | head -1)
+            registry_digest=$(digest_of "$IMAGE:$version")
+            test "$registry_digest" = "$digest" || { echo "pushed $digest but the registry holds $registry_digest" >&2; exit 1; }
+          fi
+          case "$digest" in sha256:[0-9a-f]*) ;; *) echo "unexpected digest: $digest" >&2; exit 1 ;; esac
+          echo "bilatu-camofox-image: $IMAGE:$version@$digest"

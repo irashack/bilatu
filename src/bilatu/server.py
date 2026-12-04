@@ -1,0 +1,373 @@
+"""One server: MCP tools for agents at /mcp, a small REST API for apps at /v1."""
+from __future__ import annotations
+
+import base64
+import hmac
+import logging
+from pathlib import Path
+
+import httpx
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from . import __version__
+from .backends import Camofox, Crw, Degoog, SearXNG
+from .config import Config
+from .fetcher import Fetcher
+from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
+
+log = logging.getLogger("bilatu")
+
+INSTRUCTIONS = """Bilatu searches the web and reads pages for you.
+- search: find pages; returns titles, URLs and snippets from several engines.
+- fetch: read one URL as markdown. It tries several exits and tools; when a site refuses every
+  one, the result says so - do not retry it in a loop, use another source.
+- crawl / map_site: several pages of one site, or its list of links (robots.txt is obeyed).
+- browse_*: a real browser for pages that need clicks or typing; element refs (e12) come from the
+  snapshot. Close tabs when done.
+Cite the URLs you used."""
+
+
+class State:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.client = httpx.AsyncClient(follow_redirects=False, headers={"User-Agent": f"bilatu/{__version__}"})
+        self.fetcher = Fetcher(cfg, self.client)
+        self.search_cache = TTLCache(cfg.cache_entries)
+        self.tokens = _load_tokens(cfg.tokens_file)
+        from .rerank import Reranker
+        self.reranker = Reranker(cfg.rerank_model) if cfg.rerank else None
+        if self.reranker is not None:
+            # Load the model now, off the event loop, so the first search isn't the one that
+            # waits for it (or falls back to the backend's order while it loads).
+            import threading
+            threading.Thread(target=self.reranker._load, name="rerank-load", daemon=True).start()
+
+    async def search(self, query: str, limit: int, kind: str = "web", timing: dict | None = None,
+                     fresh: bool = False) -> list[dict]:
+        """Search results, cached for search_cache_ttl. `timing`, when given, receives how long
+        the search backend and the reranker took, in milliseconds (or `cache`)."""
+        import time
+        timing = {} if timing is None else timing
+        limit = max(1, min(limit, 30))
+        key = ("search", query, limit, kind)
+        if not fresh and (hit := self.search_cache.get(key)) is not None:
+            timing["cache"] = 1
+            return hit
+        from .rerank import rerank
+        want = max(limit, self.cfg.rerank_candidates) if self.reranker else limit
+        t0 = time.monotonic()
+        rows = (await self.search_backends(query, kind))[:want]
+        t1 = time.monotonic()
+        rows = (await rerank(self.reranker, query, rows, self.cfg.rerank_timeout))[:limit]
+        t2 = time.monotonic()
+        timing.update(backend=round((t1 - t0) * 1000), rerank=round((t2 - t1) * 1000))
+        log.info("search: backend %d ms (%d results), rerank %d ms", timing["backend"], len(rows), timing["rerank"])
+        if rows:                     # an empty answer (a backend with no engines yet) is not kept
+            self.search_cache.put(key, rows, self.cfg.search_cache_ttl)
+        return rows
+
+    def authorized(self, token: str) -> str | None:
+        """The client name a token belongs to, or None. With no tokens configured, anyone."""
+        if not self.tokens:
+            return "anonymous"
+        for known, name in self.tokens.items():
+            if hmac.compare_digest(token, known):
+                return name
+        return None
+
+    async def search_backends(self, query: str, kind: str) -> list[dict]:
+        """Degoog's native API, then SearXNG's JSON API, in that order: the first that answers
+        with results wins. Raises only when none answers."""
+        backends = [b for b in ((self.cfg.degoog and Degoog(self.cfg.degoog, self.client)),
+                                (self.cfg.searxng and SearXNG(self.cfg.searxng, self.client))) if b]
+        if not backends:
+            raise RuntimeError("search is not configured (degoog or searxng)")
+        failure: Exception | None = None
+        for backend in backends:
+            try:
+                rows = await backend.search(query, kind)
+            except (httpx.HTTPError, ValueError) as exc:
+                log.warning("%s search failed: %s", type(backend).__name__, type(exc).__name__)
+                failure = exc
+                continue
+            if rows or backend is backends[-1]:
+                return rows
+        assert failure is not None
+        raise failure
+
+    async def site_map(self, url: str, want: int, timeout: float) -> list[str]:
+        """Up to `want` links of the site at `url`. crw's map first, asked for no more than
+        `want`; when it fails, times out (a large site's sitemap can take minutes) or finds
+        nothing, the links on the page itself, read through the lanes."""
+        try:
+            lane = self.fetcher.crw_lane(site_of(url))
+            links = await Crw(lane.crw, self.client).map(url, want, timeout=timeout)
+            if links:
+                return links[:want]
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            log.info("crw map of %s failed (%s): using the page's own links", site_of(url), type(exc).__name__)
+        import re
+        from urllib.parse import urldefrag, urljoin
+        page = await self.fetcher.fetch(url)
+        if not page.ok:
+            raise RuntimeError(f"map failed: {page.error or 'no lane returned the page'}")
+        seen: list[str] = []
+        for target in re.findall(r"\]\(\s*<?([^)\s>]+)", page.markdown or page.raw):
+            link = urldefrag(urljoin(page.landed or url, target))[0]
+            if link.startswith(("http://", "https://")) and link not in seen:
+                seen.append(link)
+        return seen[:want]
+
+    def degoog(self) -> Degoog:
+        if not self.cfg.degoog:
+            raise RuntimeError("search is not configured (degoog)")
+        return Degoog(self.cfg.degoog, self.client)
+
+    def camofox(self) -> Camofox:
+        if not self.cfg.camofox:
+            raise RuntimeError("browsing is not configured (camofox)")
+        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key())
+
+
+def _load_tokens(path: str | None) -> dict[str, str]:
+    if not path:
+        return {}
+    tokens = {}
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and ":" in line:
+            name, token = line.split(":", 1)
+            tokens[token.strip()] = name.strip()
+    if not tokens:
+        raise ValueError("bilatu: tokens_file holds no name:token lines")
+    return tokens
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + f"\n\n[truncated: {len(text) - limit} more characters]"
+
+
+def build(cfg: Config) -> tuple[MCPServer, State]:
+    state = State(cfg)
+    mcp = MCPServer(name="bilatu", version=__version__, instructions=INSTRUCTIONS)
+
+    async def do_search(query: str, limit: int, fresh: bool = False) -> list[dict]:
+        return await state.search(query, limit, fresh=fresh)
+
+    @mcp.tool(description="Search the web. Returns up to `limit` results (title, url, snippet, engines). "
+                          "`fresh` skips the cache.")
+    async def search(query: str, limit: int = 8, fresh: bool = False) -> list[dict]:
+        return await do_search(query, limit, fresh)
+
+    @mcp.tool(description="Read one web page as markdown. `fresh` skips the cache. When every exit is "
+                          "refused the result says blocked: use another source instead of retrying.")
+    async def fetch(url: str, fresh: bool = False, max_chars: int = 30000) -> dict:
+        try:
+            page = await state.fetcher.fetch(url, fresh=fresh)
+        except TargetRefused as exc:
+            return {"url": url, "ok": False, "error": str(exc)}
+        out = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
+        if page.ok:
+            out["markdown"] = _clip(page.markdown or page.raw, min(max_chars, cfg.max_chars))
+        else:
+            out.update(blocked=page.blocked, error=page.error, tried=page.tried)
+        return out
+
+    @mcp.tool(description="Crawl a site from `url`: up to `limit` pages, `depth` links deep, as markdown. Obeys robots.txt.")
+    async def crawl(url: str, limit: int = 10, depth: int = 1) -> list[dict]:
+        url = await check_target(url, cfg.allow_private_targets)
+        lane = state.fetcher.crw_lane(site_of(url))
+        pages = await Crw(lane.crw, state.client).crawl(url, max(1, min(limit, 50)), max(0, min(depth, 3)))
+        per = max(2000, cfg.max_chars // max(1, len(pages)))
+        return [{"url": p["url"], "markdown": _clip(p["markdown"], per)} for p in pages]
+
+    @mcp.tool(description="List the links of a site (its map), up to `limit`.")
+    async def map_site(url: str, limit: int = 200) -> list[str]:
+        url = await check_target(url, cfg.allow_private_targets)
+        return await state.site_map(url, max(1, min(limit, 1000)), timeout=45)
+
+    @mcp.tool(description="Open a page in a real browser. Returns a tab id and an accessibility snapshot "
+                          "whose element refs (e12) the other browse_ tools take. `session` keeps cookies between tabs.")
+    async def browse_open(url: str, session: str = "default") -> dict:
+        url = await check_target(url, cfg.allow_private_targets)
+        cam = state.camofox()
+        tab = await cam.open(url, session)
+        return {"tab_id": tab, "snapshot": _clip(await guarded_snapshot(cam, tab), cfg.max_chars)}
+
+    async def guarded_snapshot(cam: Camofox, tab: str, offset: int = 0) -> str:
+        """The snapshot, unless the tab was led (a redirect, a script) to a non-public address:
+        then the tab is closed and nothing it saw is returned."""
+        text, landed = await cam.snapshot(tab, offset)
+        try:
+            await check_landing(landed, cfg.allow_private_targets)
+        except TargetRefused:
+            await cam.close(tab)
+            raise
+        return text
+
+    @mcp.tool(description="Act in a browser tab: action is click (ref), type (ref, text), press (key), "
+                          "scroll (direction), navigate (url), back, forward or refresh. Returns the new snapshot.")
+    async def browse_act(tab_id: str, action: str, ref: str | None = None, text: str | None = None,
+                         key: str | None = None, direction: str | None = None, url: str | None = None) -> dict:
+        if url is not None:
+            url = await check_target(url, cfg.allow_private_targets)
+        cam = state.camofox()
+        await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
+        return {"tab_id": tab_id, "snapshot": _clip(await guarded_snapshot(cam, tab_id), cfg.max_chars)}
+
+    @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one.")
+    async def browse_snapshot(tab_id: str, offset: int = 0) -> str:
+        return _clip(await guarded_snapshot(state.camofox(), tab_id, offset), cfg.max_chars)
+
+    @mcp.tool(description="A PNG screenshot of a tab, for pages whose meaning is visual.")
+    async def browse_screenshot(tab_id: str) -> Image:
+        cam = state.camofox()
+        await guarded_snapshot(cam, tab_id)
+        return Image(data=await cam.screenshot(tab_id), format="png")
+
+    @mcp.tool(description="Close a browser tab.")
+    async def browse_close(tab_id: str) -> str:
+        await state.camofox().close(tab_id)
+        return "closed"
+
+    # --- REST, for apps --------------------------------------------------------------------
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> Response:
+        rr = state.reranker
+        rerank = "off" if rr is None else ("broken: " + rr.broken if rr.broken else "on")
+        return JSONResponse({"ok": True, "version": __version__, "lanes": [lane.name for lane in cfg.lanes],
+                             "rerank": rerank})
+
+    @mcp.custom_route("/v1/search", methods=["GET"])
+    async def rest_search(request: Request) -> Response:
+        q = request.query_params.get("q", "").strip()
+        if not q:
+            return JSONResponse({"error": "q is required"}, status_code=400)
+        limit = int(request.query_params.get("limit", "8"))
+        timing: dict = {}
+        rows = await state.search(q, limit, timing=timing, fresh=request.query_params.get("fresh") == "1")
+        # Server-Timing: where a slow search spent its time (the backend or the reranker).
+        header = ", ".join(f"{k};dur={v}" if k != "cache" else "cache" for k, v in timing.items())
+        return JSONResponse({"query": q, "results": rows}, headers={"Server-Timing": header} if header else None)
+
+    @mcp.custom_route("/v1/fetch", methods=["GET"])
+    async def rest_fetch(request: Request) -> Response:
+        url = request.query_params.get("url", "")
+        try:
+            page = await state.fetcher.fetch(url, fresh=request.query_params.get("fresh") == "1")
+        except TargetRefused as exc:
+            return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
+        body = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
+        if page.ok:
+            body["markdown"] = page.markdown or page.raw
+            return JSONResponse(body)
+        body.update(blocked=page.blocked, error=page.error, tried=page.tried)
+        return JSONResponse(body, status_code=502)
+
+    @mcp.custom_route("/v1/raw", methods=["GET"])
+    async def rest_raw(request: Request) -> Response:
+        """The page as the site sent it (a feed reader subscribes to this URL)."""
+        url = request.query_params.get("url", "")
+        try:
+            page = await state.fetcher.fetch(url, raw=True, fresh=request.query_params.get("fresh") == "1")
+        except TargetRefused as exc:
+            return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
+        if not page.ok:
+            return JSONResponse({"url": page.url, "blocked": page.blocked, "error": page.error,
+                                 "tried": page.tried}, status_code=502)
+        from .backends import sniff_type
+        body = page.raw or page.markdown
+        return Response(body, media_type=sniff_type(body, page.content_type),
+                        headers={"X-Bilatu-Via": page.via, "Cache-Control": "max-age=300"})
+
+    @mcp.custom_route("/search", methods=["GET"])
+    async def searxng_search(request: Request) -> Response:
+        """SearXNG's JSON search API, for apps that speak SearXNG (Open WebUI, Perplexica and the
+        like): GET /search?q=...&format=json. The token comes as Bearer or HTTP Basic (a SearXNG
+        URL with the token as its password)."""
+        if state.authorized(token_from(request.headers.get("authorization", ""))) is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": 'Basic realm="bilatu"'})
+        q = request.query_params.get("q", "").strip()
+        if request.query_params.get("format", "json") != "json":
+            return JSONResponse({"error": "only format=json is served"}, status_code=400)
+        if not q:
+            return JSONResponse({"error": "q is required"}, status_code=400)
+        cats = request.query_params.get("categories", "general")
+        kind = "news" if "news" in cats.split(",") else "web"
+        try:
+            page = max(1, int(request.query_params.get("pageno", "1")))
+        except ValueError:
+            page = 1
+        rows = await state.search(q, 30, kind) if page == 1 else []
+        results = [{"url": r["url"], "title": r["title"], "content": r["snippet"],
+                    "engine": (r["engines"] or ["bilatu"])[0], "engines": r["engines"] or ["bilatu"],
+                    "score": r.get("score", round(1.0 - i / (len(rows) + 1), 4)),
+                    "category": "news" if kind == "news" else "general", "parsed_url": _parsed(r["url"])}
+                   for i, r in enumerate(rows)]
+        return JSONResponse({"query": q, "number_of_results": len(results), "results": results,
+                             "answers": [], "corrections": [], "infoboxes": [], "suggestions": [],
+                             "unresponsive_engines": []})
+
+    from . import tavily
+    tavily.register(mcp, state)
+    return mcp, state
+
+
+def _parsed(url: str) -> list[str]:
+    from urllib.parse import urlsplit
+    p = urlsplit(url)
+    return [p.scheme, p.netloc, p.path, "", p.query, p.fragment]
+
+
+def token_from(header: str) -> str:
+    """The token in an Authorization header: Bearer, or Basic with the token as the password."""
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    if header.lower().startswith("basic "):
+        try:
+            return base64.b64decode(header[6:]).decode().split(":", 1)[1]
+        except (ValueError, IndexError, UnicodeDecodeError):
+            return ""
+    return ""
+
+
+class TokenAuth:
+    """Bearer token, or HTTP Basic with the token as the password (feed readers send Basic)."""
+
+    OPEN = ("/healthz",)
+    # Tavily's clients may send the key in the JSON body (`api_key`) instead of a header, so these
+    # routes check the token themselves (tavily.py, and GET /search for SearXNG's shape) and
+    # answer 401 in their own shapes.
+    SELF_CHECKED = ("/search", "/extract", "/crawl", "/map")
+
+    def __init__(self, app, tokens: dict[str, str]):
+        self.app, self.tokens = app, tokens
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or not self.tokens or scope["path"] in self.OPEN
+                or scope["path"] in self.SELF_CHECKED):
+            return await self.app(scope, receive, send)
+        header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
+        token = token_from(header)
+        if not any(hmac.compare_digest(token, t) for t in self.tokens):
+            resp = JSONResponse({"error": "unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": 'Bearer realm="bilatu"'})
+            return await resp(scope, receive, send)
+        scope.setdefault("state", {})["bilatu_client"] = self.tokens[token]
+        return await self.app(scope, receive, send)
+
+
+def asgi_app(cfg: Config):
+    mcp, state = build(cfg)
+    app = mcp.streamable_http_app(
+        stateless_http=True, json_response=True,
+        # In a cluster the Host is a Service name; the token and the network policy guard it.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        host="0.0.0.0",
+    )
+    return TokenAuth(app, state.tokens)
