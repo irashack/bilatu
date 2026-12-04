@@ -284,6 +284,18 @@ sites you read. Bilatu doesn't log in for you, and it doesn't get around paywall
 trawl in particular, can pass browser challenges; whether you enable them is your decision, and
 so is the responsibility for how you use them.
 
+## How it's made
+
+Bilatu is written by AI coding agents, mainly Anthropic's Claude, with OpenAI's Codex for some
+of the work, under its maintainer's direction. The maintainer decides what it does and how it
+behaves, and runs it on their own network; the agents write the code, the tests and these docs,
+and review each other's changes. A change merges only once CI passes: the unit tests, the
+stack's Compose check and a smoke run through a proxy lane, and, for images, the checks each
+image workflow runs before it pushes. The stack in `deploy/` was also run on real hosts with
+real VPN exits; [what has been tested](deploy/README.md#what-has-been-tested) says exactly
+what was checked and what wasn't. The logo was drawn with an image model from the maintainer's
+brief and photos of the breed, then traced to SVG. Bug reports and pull requests are welcome.
+
 ## License
 
 MIT. The backends keep their own licenses (Degoog, crw, LightPanda and trawl are AGPL-3.0,
