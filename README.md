@@ -71,6 +71,76 @@ Bilatu doesn't scrape anything itself. It sits on top of open-source tools that 
   passwords are read from files and scrubbed from errors. Clients authenticate with tokens.
 - **One interface.** The MCP tools and the REST API share one cache and one set of limits.
 
+## Quick start
+
+The commands below are the run that was tested on a fresh host (Fedora, rootful Docker Engine 29,
+two [PIA](https://www.privateinternetaccess.com/) exits through
+[Molebridge](https://github.com/irashack/molebridge) v0.14.5), from installing Docker to the first
+search. Other VPN providers, gluetun, or a plain proxy: [deploy/README.md](deploy/README.md) says
+what to change. The first `up` builds crw from source (about 12 minutes); set `CRW_IMAGE`,
+`CAMOFOX_IMAGE` and `BILATU_IMAGE` in `.env` to the ghcr.io images to skip the builds.
+
+```sh
+sudo dnf config-manager addrepo --from-repofile https://download.docker.com/linux/fedora/docker-ce.repo
+sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker; sudo usermod -aG docker "$USER"   # then log in again
+cd ~
+curl -fsSLO https://github.com/irashack/molebridge/releases/download/v0.14.5/molebridge-v0.14.5.tar.gz
+tar -xzf molebridge-v0.14.5.tar.gz          # .env's MB=../../molebridge-v0.14.5 expects it beside the clone
+git clone https://github.com/irashack/bilatu.git && cd bilatu/deploy
+cp .env.example .env   # then set: A_SERVER=us_chicago, B_PROVIDER=pia, B_EXIT_IF=pia, B_SERVER=de_berlin,
+                       # A_SIDECAR_HOST_RESOLVERS=1.1.1.1, B_SIDECAR_HOST_RESOLVERS=1.1.1.1,
+                       # PANEL_USER=<the output of: id -u>:<the output of: id -g>
+for x in a b; do
+  mkdir -p exit-$x/state/panel exit-$x/state/applier exit-$x/secrets/pia exit-$x/tunnel/wg_confs
+  chmod 700 exit-$x/secrets exit-$x/secrets/pia exit-$x/tunnel/wg_confs
+  cp resolv.conf.pia exit-$x/resolv.conf
+done
+mkdir -p exit-b/state/proxy exit-b/secrets/proxy secrets state/bilatu state/degoog
+IMAGE=$(awk '/^ *image:/ {print $2; exit}' ../../molebridge-v0.14.5/compose.yaml)
+for x in a b; do docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/exit-$x/tunnel/wg_confs:/out" "$IMAGE" prepare-config --pia /out/pia.conf; done
+for x in a b; do (umask 077
+  read -rp "PIA username: " u && printf '%s' "$u" > exit-$x/secrets/pia/username
+  read -rsp "PIA password: " p && printf '%s' "$p" > exit-$x/secrets/pia/password; echo); done
+(umask 077; r() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+ r > exit-b/secrets/proxy/password
+ printf 'CRW_CRAWLER__PROXY=socks5h://any.s_crw:%s@%s:1080\n' "$(cat exit-b/secrets/proxy/password)" 172.31.250.11 > exit-b/secrets/crw-proxy.env
+ printf 'me:%s\n' "$(r)" > secrets/bilatu-tokens
+ printf 'DEGOOG_SETTINGS_PASSWORDS=%s\n' "$(r)" > secrets/degoog.env
+ r > secrets/camofox-key
+ printf 'CAMOFOX_API_KEY=%s\nCRW_RENDERER__CAMOUFOX__API_KEY=%s\n' "$(cat secrets/camofox-key)" "$(cat secrets/camofox-key)" > secrets/camofox.env)
+docker compose up -d
+curl -s http://127.0.0.1:8080/healthz
+curl -s -H "Authorization: Bearer $(cut -d: -f2 secrets/bilatu-tokens)" 'http://127.0.0.1:8080/v1/search?q=linux+kernel'
+```
+
+`secrets/bilatu-tokens` holds the token (`me:<token>`) your agents and apps use. Register Bilatu
+with an MCP client as a streamable HTTP server at `http://<host>:8080/mcp`, with that token as a
+bearer token; in Claude Code, for example:
+
+```sh
+claude mcp add --transport http bilatu http://127.0.0.1:8080/mcp --header "Authorization: Bearer <token>"
+```
+
+## Have your agent set this up
+
+A coding agent with a shell (Claude Code, Codex and the like) can run the quick start for you.
+It needs a Linux host where it may use `sudo` (or one with Docker Engine and the Compose plugin
+already installed), and your VPN login, which you type into the prompts yourself so it never
+enters the agent's context. Paste this into the agent:
+
+> Set up Bilatu (https://github.com/irashack/bilatu) on this machine. Follow the README's
+> "Quick start" and deploy/README.md: install Docker Engine and the Compose plugin if they are
+> missing, put Molebridge beside the clone, fill in deploy/.env for my VPN provider (ask me which
+> provider and which two exit locations I want), create the state and secret directories and the
+> random secrets as shown, and run `docker compose up -d` in deploy/. Never read, print or store
+> my VPN password: let me type it into the `read -rsp` prompt myself. When it is up, check that
+> both exits verified (`docker compose logs exit-a exit-b`), that `/healthz` answers, and that a
+> search through `/v1/search` returns results. Then register Bilatu with yourself as an MCP server
+> (streamable HTTP at `http://127.0.0.1:8080/mcp`, the token from deploy/secrets/bilatu-tokens
+> as a bearer token) and show me one search through the MCP `search` tool. If any step fails,
+> stop and tell me which step and the error, rather than working around it.
+
 ## Interfaces
 
 MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
