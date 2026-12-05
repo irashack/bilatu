@@ -207,7 +207,7 @@ class Crw:
         data = d.get("data") or {}
         meta = data.get("metadata") or {}
         status = int(meta.get("statusCode") or meta.get("status_code") or r.status_code or 0)
-        error = "" if d.get("success", r.is_success) else str(d.get("error") or f"crw answered {r.status_code}")
+        error = "" if d.get("success", r.is_success) else _scrub(str(d.get("error") or f"crw answered {r.status_code}"))
         page = Page(url, status=status, markdown=data.get("markdown") or "",
                     raw=data.get("rawHtml") or data.get("html") or "",
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
@@ -219,6 +219,13 @@ class Crw:
         return page
 
     async def crawl(self, url: str, limit: int, depth: int, poll_seconds: float = 120) -> list[dict]:
+        return (await self.crawl_job(url, limit, depth, poll_seconds))[1]
+
+    async def crawl_job(self, url: str, limit: int, depth: int,
+                        poll_seconds: float = 120) -> tuple[str, list[dict]]:
+        """(crw's final status, or "timeout" when polling ran out, and the pages so far). Each page
+        has `url` (where the crawl asked), `landed` (where it ended, after redirects) and
+        `markdown`. Cancelling the caller cancels crw's job too."""
         import asyncio
         r = await self.client.post(f"{self.base}/v1/crawl", json={
             "url": url, "limit": limit, "maxDepth": depth,
@@ -229,12 +236,39 @@ class Crw:
             raise RuntimeError(f"crw did not start a crawl: {r.text[:200]}")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + poll_seconds
-        while True:
-            s = (await self.client.get(f"{self.base}/v1/crawl/{job}", timeout=30)).json()
-            if s.get("status") in ("completed", "failed", "cancelled") or loop.time() > deadline:
-                return [{"url": (p.get("metadata") or {}).get("sourceURL") or (p.get("metadata") or {}).get("url", ""),
-                         "markdown": p.get("markdown") or ""} for p in s.get("data") or []]
-            await asyncio.sleep(2)
+        status = "timeout"
+        try:
+            while True:
+                resp = await self.client.get(f"{self.base}/v1/crawl/{job}", timeout=30)
+                resp.raise_for_status()
+                s = resp.json()
+                if not isinstance(s, dict):
+                    raise ValueError("crw's crawl status is not an object")
+                done = s.get("status") in ("completed", "failed", "cancelled")
+                if done or loop.time() > deadline:
+                    status = str(s["status"]) if done else "timeout"
+                    break
+                await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._cancel(job))
+            raise
+        if status == "timeout":
+            await self._cancel(job)
+        pages = []
+        for p in s.get("data") or []:
+            if not isinstance(p, dict):
+                continue
+            meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+            source = str(meta.get("sourceURL") or meta.get("url") or "")
+            pages.append({"url": source, "landed": str(meta.get("url") or source),
+                          "markdown": str(p.get("markdown") or "")})
+        return status, pages
+
+    async def _cancel(self, job: str) -> None:
+        try:
+            await self.client.delete(f"{self.base}/v1/crawl/{job}", timeout=10)
+        except httpx.HTTPError:
+            pass
 
     async def map(self, url: str, limit: int = 200, timeout: float = 60) -> list[str]:
         r = await self.client.post(f"{self.base}/v1/map", json={"url": url, "limit": limit}, timeout=timeout)

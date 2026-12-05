@@ -11,8 +11,8 @@
 
 Bilatu is a self-hosted search engine, page reader and browser for AI agents and ordinary apps.
 Every request leaves through the VPN exits you already run (Molebridge, gluetun or any proxy),
-and when a site turns one exit away, Bilatu tries the next. It speaks MCP to agents, Tavily's API
-to the many tools that already know it, and plain HTTP to everything else. *Bilatu* is Basque
+and when a site turns one exit away, Bilatu tries the next. It speaks MCP to agents, Tavily's and Firecrawl's APIs
+to the many tools that already know them, and plain HTTP to everything else. *Bilatu* is Basque
 for "search", and the hound in the logo is an *erbi txakur*, the Basque scent hound.
 
 Molebridge is the recommended way to run the exits, not
@@ -183,6 +183,30 @@ Tavily's shape (`{"detail": {"error": ...}}`, with 400, 401 or 502). What Bilatu
 counterpart for is accepted and left out: `include_answer` returns `"answer": null` (Bilatu runs
 no language model), `include_images` returns an empty list, crawl `instructions` and time filters
 are ignored, and `include_usage` reports zero credits.
+
+Firecrawl-compatible (a drop-in for Firecrawl's SDKs, `firecrawl-py` and `@mendable/firecrawl-js`,
+and for tools that take a self-hosted Firecrawl URL). Set the client's API URL to Bilatu
+(`http://bilatu:8080`, no path) and its API key to a Bilatu token. Both API versions are served:
+
+| Endpoint | Does |
+|---|---|
+| `POST /v1/scrape`, `/v2/scrape` | One page read through the lanes: `formats` `markdown`, `html`, `rawHtml`, `links` (names or v2's `{"type": ...}` objects), `timeout` in milliseconds (up to 110 s), v2's `maxAge: 0` reads it fresh. `metadata` carries `title`, `description`, `language`, `sourceURL`, `url` and `statusCode` |
+| `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`, `timeout` in milliseconds for the whole search; `scrapeOptions.formats` also reads each result. v1 answers with one list (web, then news), v2 with `data.web` and `data.news` |
+| `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains` |
+| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once |
+
+```python
+from firecrawl import Firecrawl
+fc = Firecrawl(api_key="<a Bilatu token>", api_url="http://bilatu:8080")
+fc.scrape("https://example.org", formats=["markdown"])
+```
+
+Errors use Firecrawl's shape (`{"success": false, "error": ...}`): 400 for a bad request or a
+refused address, 401, 403 when every lane was refused (a blocked page), 408 when it ran out of
+time, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
+lane returned the page. The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
+counterpart for (`screenshot`, `json`, `summary`, `changeTracking` and the like) and page
+`actions` are accepted and left out, with a `warning`; usage is reported as zero credits.
 
 SearXNG-compatible, for apps that take a SearXNG URL (Open WebUI, Perplexica and the like):
 `GET /search?q=<query>&format=json` (`categories=news` for news) answers in SearXNG's JSON shape.
