@@ -313,8 +313,9 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                              "answers": [], "corrections": [], "infoboxes": [], "suggestions": [],
                              "unresponsive_engines": []})
 
-    from . import tavily
+    from . import firecrawl, tavily
     tavily.register(mcp, state)
+    firecrawl.register(mcp, state)
     return mcp, state
 
 
