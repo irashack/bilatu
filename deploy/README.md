@@ -50,7 +50,7 @@ address (`C_ADDRESS`) and a crw port (3002) of its own, and add a `[[lanes]]` en
 
 Needs Docker Compose 2.24.4 or later (for `!override` and `!reset`). podman-compose is untested.
 
-1. Unpack a Molebridge release (v0.14.5 is the pinned one) and set `MB` to its directory. Copy
+1. Unpack a Molebridge release (v0.14.6 is the pinned one) and set `MB` to its directory. Copy
    `.env.example` to `.env` and set each exit's provider and server. Choose an unused private
    `PROJECT_SUBNET`, and if you change `B_ADDRESS`, change it in `bilatu.toml` too.
 2. Set up each exit's directories as Molebridge's
@@ -142,7 +142,7 @@ The exits' WireGuard tunnels use an MTU of 1420, so the path to the provider mus
 fragmenting it: on a host or pod whose path is smaller, the exits verify and searches look
 fine at first, but every TLS handshake through the tunnel fails, so search, fetch, the proxy
 and `degoog-setup` all fail. Set `EXIT_MTU` in `.env` to the path's MTU minus 60, or lower; it
-applies to both exits. It needs a Molebridge release with `EXIT_MTU` in `MB`
+applies to both exits. It needs Molebridge v0.14.6 or later in `MB`
 (irashack/molebridge#192; Molebridge's docs/configuration.md, "The tunnel MTU"). On a pod whose
 path carried 1230 bytes (its `eth0` said 1280), `1160` worked and 1220 did not. Check it with a
 fetch of a page of a few KB, not a short request.

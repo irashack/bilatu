@@ -76,7 +76,7 @@ Bilatu doesn't scrape anything itself. It sits on top of open-source tools that 
 The commands below are the run that was tested on a fresh host (Fedora, rootful Docker Engine 29,
 two [PIA](https://www.privateinternetaccess.com/) exits through
 [Molebridge](https://github.com/irashack/molebridge) v0.14.5), from installing Docker to the first
-search. Other VPN providers, gluetun, or a plain proxy: [deploy/README.md](deploy/README.md) says
+search. They now pin Molebridge v0.14.6, which adds `EXIT_MTU` for small paths. Other VPN providers, gluetun, or a plain proxy: [deploy/README.md](deploy/README.md) says
 what to change. The first `up` builds crw from source (about 12 minutes); set `CRW_IMAGE`,
 `CAMOFOX_IMAGE` and `BILATU_IMAGE` in `.env` to the ghcr.io images to skip the builds.
 
@@ -85,8 +85,8 @@ sudo dnf config-manager addrepo --from-repofile https://download.docker.com/linu
 sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 sudo systemctl enable --now docker; sudo usermod -aG docker "$USER"   # then log in again
 cd ~
-curl -fsSLO https://github.com/irashack/molebridge/releases/download/v0.14.5/molebridge-v0.14.5.tar.gz
-tar -xzf molebridge-v0.14.5.tar.gz          # .env's MB=../../molebridge-v0.14.5 expects it beside the clone
+curl -fsSLO https://github.com/irashack/molebridge/releases/download/v0.14.6/molebridge-v0.14.6.tar.gz
+tar -xzf molebridge-v0.14.6.tar.gz          # .env's MB=../../molebridge-v0.14.6 expects it beside the clone
 git clone https://github.com/irashack/bilatu.git && cd bilatu/deploy
 cp .env.example .env   # then set: A_SERVER=us_chicago, B_PROVIDER=pia, B_EXIT_IF=pia, B_SERVER=de_berlin,
                        # A_SIDECAR_HOST_RESOLVERS=1.1.1.1, B_SIDECAR_HOST_RESOLVERS=1.1.1.1,
@@ -97,7 +97,7 @@ for x in a b; do
   cp resolv.conf.pia exit-$x/resolv.conf
 done
 mkdir -p exit-b/state/proxy exit-b/secrets/proxy secrets state/bilatu state/degoog
-IMAGE=$(awk '/^ *image:/ {print $2; exit}' ../../molebridge-v0.14.5/compose.yaml)
+IMAGE=$(awk '/^ *image:/ {print $2; exit}' ../../molebridge-v0.14.6/compose.yaml)
 for x in a b; do docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/exit-$x/tunnel/wg_confs:/out" "$IMAGE" prepare-config --pia /out/pia.conf; done
 for x in a b; do (umask 077
   read -rp "PIA username: " u && printf '%s' "$u" > exit-$x/secrets/pia/username
