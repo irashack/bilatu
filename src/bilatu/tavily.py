@@ -326,6 +326,7 @@ class Tavily:
                 continue
             try:
                 await check_landing(p["url"], self.cfg.allow_private_targets)
+                await check_landing(p["landed"], self.cfg.allow_private_targets)
             except TargetRefused:
                 continue
             if judge(200, p["markdown"], min_chars=self.cfg.min_content_chars):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import logging
 from pathlib import Path
@@ -181,6 +182,14 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         url = await check_target(url, cfg.allow_private_targets)
         lane = state.fetcher.crw_lane(site_of(url))
         pages = await Crw(lane.crw, state.client).crawl(url, max(1, min(limit, 50)), max(0, min(depth, 3)))
+        kept = []
+        for p in pages:
+            try:
+                await check_landing(p["landed"], cfg.allow_private_targets)
+            except TargetRefused:
+                continue
+            kept.append(p)
+        pages = kept
         per = max(2000, cfg.max_chars // max(1, len(pages)))
         return [{"url": p["url"], "markdown": _clip(p["markdown"], per)} for p in pages]
 
@@ -356,10 +365,14 @@ class TokenAuth:
         header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
         token = token_from(header)
         if not any(hmac.compare_digest(token, t) for t in self.tokens):
-            resp = JSONResponse({"error": "unauthorized"}, status_code=401,
+            # `success` is for Firecrawl's clients, which read it beside `error`.
+            resp = JSONResponse({"success": False, "error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="bilatu"'})
             return await resp(scope, receive, send)
-        scope.setdefault("state", {})["bilatu_client"] = self.tokens[token]
+        state = scope.setdefault("state", {})
+        state["bilatu_client"] = self.tokens[token]
+        # Which token, not just its name (names may repeat): what owns a Firecrawl crawl.
+        state["bilatu_token_id"] = hashlib.sha256(token.encode()).hexdigest()[:32]
         return await self.app(scope, receive, send)
 
 

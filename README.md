@@ -191,9 +191,9 @@ and for tools that take a self-hosted Firecrawl URL). Set the client's API URL t
 | Endpoint | Does |
 |---|---|
 | `POST /v1/scrape`, `/v2/scrape` | One page read through the lanes: `formats` `markdown`, `html`, `rawHtml`, `links` (names or v2's `{"type": ...}` objects), `timeout` in milliseconds (up to 110 s), v2's `maxAge: 0` reads it fresh. `metadata` carries `title`, `description`, `language`, `sourceURL`, `url` and `statusCode` |
-| `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`; `scrapeOptions.formats` also reads each result. v1 answers with a list, v2 with `data.web` and `data.news` |
+| `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`, `timeout` in milliseconds for the whole search; `scrapeOptions.formats` also reads each result. v1 answers with one list (web, then news), v2 with `data.web` and `data.news` |
 | `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains` |
-| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions, `allowExternalLinks`, `allowSubdomains`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. Only the token that started a crawl can read it; finished crawls are kept for an hour |
+| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once |
 
 ```python
 from firecrawl import Firecrawl
@@ -203,7 +203,8 @@ fc.scrape("https://example.org", formats=["markdown"])
 
 Errors use Firecrawl's shape (`{"success": false, "error": ...}`): 400 for a bad request or a
 refused address, 401, 403 when every lane was refused (a blocked page), 408 when it ran out of
-time, 429 for too many crawls at once, 502 when no lane returned the page. Formats Bilatu has no
+time, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
+lane returned the page. The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
 counterpart for (`screenshot`, `json`, `summary`, `changeTracking` and the like) and page
 `actions` are accepted and left out, with a `warning`; usage is reported as zero credits.
 

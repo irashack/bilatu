@@ -6,10 +6,13 @@ Pages are read through Bilatu's lane ladder, so a scrape gets the same exits, bl
 detection, pacing and cache as /v1/fetch. What Bilatu has no counterpart for is accepted and left
 out, with a `warning`: formats other than markdown, html, rawHtml and links (screenshots, JSON
 extraction, summaries, change tracking), page actions, location and time filters. Usage is
-reported as zero credits."""
+reported as zero credits.
+
+Errors carry fixed messages: what a backend said stays in Bilatu's log, never in a response."""
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html as html_lib
 import logging
 import re
@@ -36,6 +39,10 @@ MAX_CRAWL_DEPTH = 3
 CRAWLS_AT_ONCE = 4
 CRAWL_KEEP_SECONDS = 3600
 CRAWLS_KEPT = 100
+# Path filters run Python regular expressions on the event loop: keep them small.
+MAX_PATTERNS = 20
+MAX_PATTERN_CHARS = 200
+MAX_PATH_CHARS = 2048
 
 
 class FirecrawlError(Exception):
@@ -58,6 +65,12 @@ def _int(body: dict, key: str, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         raise FirecrawlError(400, f"{key} must be a whole number")
     return max(low, min(value, high))
+
+
+def _bool(body: dict, key: str, default: bool) -> bool:
+    """An unset option that an SDK sends as null keeps its default."""
+    value = body.get(key)
+    return default if value is None else bool(value)
 
 
 def _strings(body: dict, key: str) -> list[str]:
@@ -86,6 +99,8 @@ def formats_of(options: dict, default: tuple[str, ...] = ("markdown",)) -> tuple
 
 
 def _timeout_seconds(body: dict, default_ms: int) -> float:
+    if not isinstance(body, dict):
+        return default_ms / 1000
     try:
         ms = float(body.get("timeout") or default_ms)
     except (TypeError, ValueError):
@@ -103,29 +118,60 @@ def title_of(markdown: str, raw: str) -> str:
 
 def _meta(raw: str, *names: str) -> str:
     for name in names:
-        for pattern in (rf'<meta[^>]+(?:name|property)=["\']{re.escape(name)}["\'][^>]*content=["\']([^"\']*)',
-                        rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:name|property)=["\']{re.escape(name)}["\']'):
-            m = re.search(pattern, raw or "", re.I)
-            if m and m.group(1).strip():
-                return html_lib.unescape(m.group(1)).strip()[:500]
+        for pattern in (rf'<meta[^>]+(?:name|property)=["\']{re.escape(name)}["\'][^>]*content=(["\'])(.*?)\1',
+                        rf'<meta[^>]+content=(["\'])(.*?)\1[^>]*(?:name|property)=["\']{re.escape(name)}["\']'):
+            m = re.search(pattern, raw or "", re.I | re.S)
+            if m and m.group(2).strip():
+                return html_lib.unescape(m.group(2)).strip()[:500]
     return ""
 
 
 def links_of(markdown: str, raw: str, base: str) -> list[str]:
     targets = re.findall(r"""<a\s[^>]*href=["']([^"'#][^"']*)["']""", raw or "", re.I)
     targets += re.findall(r"(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)", markdown or "")
-    seen: list[str] = []
+    seen: dict[str, None] = {}
     for t in targets:
-        link = urldefrag(urljoin(base, html_lib.unescape(t)))[0]
-        if link.startswith(("http://", "https://")) and link not in seen:
-            seen.append(link)
-    return seen
+        try:
+            link = urldefrag(urljoin(base, html_lib.unescape(t)))[0]
+        except ValueError:
+            continue
+        if link.startswith(("http://", "https://")):
+            seen.setdefault(link, None)
+    return list(seen)
+
+
+def _host_matches(url: str, domains: list[str]) -> bool:
+    """Firecrawl's includeDomains/excludeDomains: bare names, `*.name` or URLs."""
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    for d in domains:
+        d = d.lower().strip().removeprefix("*.").rstrip(".")
+        if "//" in d:
+            d = urlsplit(d).hostname or d
+        if d and (host == d or host.endswith("." + d)):
+            return True
+    return False
+
+
+def _patterns(body: dict, key: str) -> list[re.Pattern]:
+    values = _strings(body, key)
+    if len(values) > MAX_PATTERNS or any(len(v) > MAX_PATTERN_CHARS for v in values):
+        raise FirecrawlError(400, f"{key} takes at most {MAX_PATTERNS} patterns of {MAX_PATTERN_CHARS} characters")
+    try:
+        return [re.compile(v) for v in values]
+    except re.error as exc:
+        raise FirecrawlError(400, f"a path pattern is not a regular expression: {exc}")
 
 
 def _host_ok(url: str, base: str, subdomains: bool, external: bool) -> bool:
     if external:
         return True
-    host = (urlsplit(url).hostname or "").lower()
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
     root = (urlsplit(base).hostname or "").lower().removeprefix("www.")
     if host.removeprefix("www.") == root:
         return True
@@ -141,7 +187,16 @@ class Crawl:
     status: str = "scraping"
     data: list[dict] = field(default_factory=list)
     error: str = ""
+    finished: float = 0.0
     task: asyncio.Task | None = None
+
+    def end(self, status: str, error: str = "") -> None:
+        if self.status == "scraping":
+            self.status, self.error, self.finished = status, error, time.time()
+
+    @property
+    def expires(self) -> float:
+        return (self.finished or time.time()) + CRAWL_KEEP_SECONDS
 
 
 class Firecrawl:
@@ -178,12 +233,17 @@ class Firecrawl:
             except asyncio.TimeoutError:
                 raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
             if not page.ok:
-                status = 403 if page.blocked else 502
-                raise FirecrawlError(status, page.error or "no lane returned the page")
+                # page.error can quote a backend: it goes to the log, not to the client.
+                log.info("firecrawl scrape of %s failed: %s", site_of(url), page.error)
+                if page.blocked:
+                    raise FirecrawlError(403, "the site blocked every lane")
+                if "out of time" in (page.error or ""):
+                    raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
+                raise FirecrawlError(502, "no lane returned the page")
             return page
 
         md_page = await read(False) if want_md else None
-        raw_page = await read(True) if want_raw else None
+        raw_page = md_page if want_raw and md_page and md_page.raw else (await read(True) if want_raw else None)
         page = md_page or raw_page
         markdown = (md_page.markdown or html_text(md_page.raw)) if md_page else ""
         raw = raw_page.raw if raw_page else (md_page.raw if md_page else "")
@@ -228,43 +288,65 @@ class Firecrawl:
     # --- POST /v1/search, /v2/search ---------------------------------------------------------
 
     async def search(self, body: dict, version: int, request: Request) -> dict:
+        timeout = _timeout_seconds(body, 60000)
+        try:
+            return await asyncio.wait_for(self._search(body, version, timeout), timeout)
+        except asyncio.TimeoutError:
+            raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
+
+    async def _search(self, body: dict, version: int, deadline_s: float) -> dict:
+        started = time.monotonic()
         query = str(body.get("query") or "").strip()
         if not query:
             raise FirecrawlError(400, "query is required")
         limit = _int(body, "limit", 5, 1, MAX_SEARCH)
+        raw_sources = body.get("sources") or ["web"]
+        if not isinstance(raw_sources, list):
+            raise FirecrawlError(400, "sources must be a list")
         sources = []
-        for s in body.get("sources") or ["web"]:
+        for s in raw_sources:
             name = s.get("type") if isinstance(s, dict) else s
-            if isinstance(name, str) and name not in sources:
+            if not isinstance(name, str):
+                raise FirecrawlError(400, "each source must be a name or an object with a type")
+            if name not in sources:
                 sources.append(name)
         warnings = [f"{s} search is not supported by Bilatu" for s in sources if s not in ("web", "news")]
+        warnings += [f"{k} is not supported by Bilatu" for k in ("location", "tbs", "country") if body.get(k)]
 
         include = _strings(body, "includeDomains")
         exclude = _strings(body, "excludeDomains")
 
         def keep(r: dict) -> bool:
-            host = (urlsplit(r["url"]).hostname or "").lower()
-            match = lambda ds: any(host == d.lower() or host.endswith("." + d.lower()) for d in ds)
-            return (not include or match(include)) and not (exclude and match(exclude))
+            return ((not include or _host_matches(r["url"], include))
+                    and not (exclude and _host_matches(r["url"], exclude)))
 
         async def rows_for(kind: str) -> list[dict]:
             rows = await self.state.search(query, 30 if (include or exclude) else max(limit, 10), kind)
             return [r for r in rows if keep(r)][:limit]
 
-        options = body.get("scrapeOptions") or {}
+        options = body.get("scrapeOptions")
+        options = {} if options is None else options
         if not isinstance(options, dict):
             raise FirecrawlError(400, "scrapeOptions must be an object")
         formats, unsupported = formats_of(options, default=())
         warnings += [f"format {f} is not supported by Bilatu" for f in unsupported]
-        timeout = _timeout_seconds(options, 30000)
+        per_page = _timeout_seconds(options, 30000)
         gate = asyncio.Semaphore(FETCHES_AT_ONCE)
 
         async def enrich(item: dict) -> None:
             async with gate:
+                # Each page gets what is left of the request's own timeout, at most its own.
+                left = min(per_page, deadline_s - (time.monotonic() - started))
                 try:
-                    doc = await self.document(item["url"], formats, timeout)
-                except (FirecrawlError, TargetRefused, httpx.HTTPError, OSError) as exc:
-                    item.setdefault("metadata", {})["error"] = str(exc)[:200] or type(exc).__name__
+                    if left <= 0:
+                        raise FirecrawlError(408, "timed out")
+                    doc = await self.document(item["url"], formats, left)
+                except (FirecrawlError, TargetRefused) as exc:
+                    item.setdefault("metadata", {})["error"] = str(exc)[:200]
+                    return
+                except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                    log.info("firecrawl search enrichment failed: %s", type(exc).__name__)
+                    item.setdefault("metadata", {})["error"] = "no lane returned the page"
                     return
             item.update(doc)
 
@@ -276,7 +358,8 @@ class Firecrawl:
             await asyncio.gather(*(enrich(item) for item in web + news))
 
         if version == 1:
-            out: dict = {"success": True, "data": web or news}
+            # v1 has one list: web results, then news.
+            out: dict = {"success": True, "data": web + news}
         else:
             data: dict = {}
             if "web" in sources:
@@ -296,11 +379,14 @@ class Firecrawl:
         url = await self._target(body)
         limit = _int(body, "limit", 200, 1, MAX_MAP)
         search = str(body.get("search") or "").strip().lower()
-        subdomains = bool(body.get("includeSubdomains", True))
+        subdomains = _bool(body, "includeSubdomains", True)
         timeout = _timeout_seconds(body, 30000)
         want = min(MAX_MAP, limit * 5) if search else limit
-        links = [u for u in await self.state.site_map(url, want, timeout)
-                 if u and _host_ok(u, url, subdomains, external=False)]
+        try:
+            found = await asyncio.wait_for(self.state.site_map(url, want, timeout), timeout)
+        except asyncio.TimeoutError:
+            raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
+        links = [u for u in found if isinstance(u, str) and u and _host_ok(u, url, subdomains, external=False)]
         if search:
             words = re.findall(r"\w+", search)
             score = lambda u: sum(1 for w in words if w in u.lower())
@@ -319,10 +405,14 @@ class Firecrawl:
         return await check_target(raw, self.cfg.allow_private_targets)
 
     def _expire(self) -> None:
-        cutoff = time.time() - CRAWL_KEEP_SECONDS
+        """Forget finished crawls past their expiry; past CRAWLS_KEPT, the oldest finished first."""
+        now = time.time()
         for job_id, job in list(self.crawls.items()):
-            if job.created < cutoff and (job.task is None or job.task.done()):
+            if job.status != "scraping" and job.expires < now:
                 del self.crawls[job_id]
+        finished = sorted((j for j in self.crawls.values() if j.status != "scraping"), key=lambda j: j.finished)
+        for job in finished[:max(0, len(self.crawls) - CRAWLS_KEPT + 1)]:
+            del self.crawls[job.id]
 
     async def crawl(self, body: dict, version: int, request: Request) -> dict:
         url = await self._target(body)
@@ -330,25 +420,32 @@ class Firecrawl:
         running = sum(1 for j in self.crawls.values() if j.status == "scraping")
         if running >= CRAWLS_AT_ONCE or len(self.crawls) >= CRAWLS_KEPT:
             raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
-        include = _strings(body, "includePaths")
-        exclude = _strings(body, "excludePaths")
-        try:
-            include_re = [re.compile(p) for p in include]
-            exclude_re = [re.compile(p) for p in exclude]
-        except re.error as exc:
-            raise FirecrawlError(400, f"a path pattern is not a regular expression: {exc}")
+        include_re = _patterns(body, "includePaths")
+        exclude_re = _patterns(body, "excludePaths")
         limit = _int(body, "limit", 10, 1, MAX_CRAWL_PAGES)
         depth_key = "maxDiscoveryDepth" if version == 2 and "maxDiscoveryDepth" in body else "maxDepth"
         depth = _int(body, depth_key, 2, 0, MAX_CRAWL_DEPTH)
-        external = bool(body.get("allowExternalLinks", False))
-        subdomains = bool(body.get("allowSubdomains", False))
-        options = body.get("scrapeOptions") or {}
-        formats, _ = formats_of(options if isinstance(options, dict) else {})
+        external = _bool(body, "allowExternalLinks", False)
+        subdomains = _bool(body, "allowSubdomains", False)
+        options = body.get("scrapeOptions")
+        options = {} if options is None else options
+        if not isinstance(options, dict):
+            raise FirecrawlError(400, "scrapeOptions must be an object")
+        formats, unsupported = formats_of(options)
+        # crw crawls in markdown only.
+        unsupported += [f for f in formats if f in ("html", "rawHtml")]
+        lane = self.state.fetcher.crw_lane(site_of(url))
+        # crw does not take these filters: they apply to the pages it returns, so ask it for more.
+        filtered = bool(include_re or exclude_re)
+        ask = MAX_CRAWL_PAGES if filtered else limit
+        warnings = [f"format {f} is not supported by Bilatu's crawl" for f in unsupported]
+        if filtered or external or subdomains:
+            warnings.append("path and host options filter the pages found; they do not steer the crawl")
 
-        job = Crawl(id=str(uuid.uuid4()), client=_client(request), url=url)
+        job = Crawl(id=str(uuid.uuid4()), client=_owner(request), url=url)
 
         def keep(page_url: str) -> bool:
-            path = urlsplit(page_url).path or "/"
+            path = (urlsplit(page_url).path or "/")[:MAX_PATH_CHARS]
             if include_re and not any(p.search(path) for p in include_re):
                 return False
             if any(p.search(path) for p in exclude_re):
@@ -357,46 +454,63 @@ class Firecrawl:
 
         async def run() -> None:
             try:
-                lane = self.state.fetcher.crw_lane(site_of(url))
-                pages = await Crw(lane.crw, self.state.client).crawl(url, limit, depth)
+                status, pages = await Crw(lane.crw, self.state.client).crawl_job(url, ask, depth)
+                budget = self.cfg.max_chars
                 for p in pages:
-                    if not p["url"] or not keep(p["url"]):
+                    if len(job.data) >= limit:
+                        break
+                    if not p["url"] or not keep(p["url"]) or not keep(p["landed"]):
                         continue
                     try:
                         await check_landing(p["url"], self.cfg.allow_private_targets)
+                        await check_landing(p["landed"], self.cfg.allow_private_targets)
                     except TargetRefused:
                         continue
                     if judge(200, p["markdown"], min_chars=self.cfg.min_content_chars):
                         continue
-                    doc: dict = {"markdown": p["markdown"]}
+                    markdown = p["markdown"][:budget]
+                    doc: dict = {}
+                    if "markdown" in formats or not formats:
+                        doc["markdown"] = markdown
                     if "links" in formats:
-                        doc["links"] = links_of(p["markdown"], "", p["url"])
-                    doc["metadata"] = {"title": title_of(p["markdown"], ""), "sourceURL": p["url"],
-                                       "url": p["url"], "statusCode": 200}
+                        doc["links"] = links_of(markdown, "", p["landed"])
+                    doc["metadata"] = {"title": title_of(markdown, ""), "sourceURL": p["url"],
+                                       "url": p["landed"], "statusCode": 200}
                     job.data.append(doc)
-                job.status = "completed"
+                if status == "completed":
+                    job.end("completed")
+                elif status == "timeout":
+                    job.end("failed", "the crawl ran out of time")
+                elif status == "cancelled":
+                    job.end("cancelled")
+                else:
+                    job.end("failed", "the crawl failed")
             except asyncio.CancelledError:
-                job.status = "cancelled"
+                job.end("cancelled")
                 raise
-            except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            except Exception as exc:  # the task's boundary: a crawl never stays "scraping"
                 log.info("crawl of %s failed: %s", site_of(url), type(exc).__name__)
-                job.status, job.error = "failed", f"the crawl failed: {type(exc).__name__}"
+                job.end("failed", "the crawl failed")
 
         self.crawls[job.id] = job
         job.task = asyncio.create_task(run())
         base = str(request.base_url).rstrip("/")
-        return {"success": True, "id": job.id, "url": f"{base}/v{version}/crawl/{job.id}"}
+        out = {"success": True, "id": job.id, "url": f"{base}/v{version}/crawl/{job.id}"}
+        if warnings:
+            out["warning"] = "; ".join(warnings)
+        return out
 
     def _job(self, request: Request) -> Crawl:
+        self._expire()
         job = self.crawls.get(request.path_params.get("job_id", ""))
-        if job is None or job.client != _client(request):
+        if job is None or not hmac.compare_digest(job.client, _owner(request)):
             raise FirecrawlError(404, "crawl not found")
         return job
 
     async def crawl_status(self, request: Request) -> dict:
         job = self._job(request)
         out = {"success": True, "status": job.status, "total": len(job.data), "completed": len(job.data),
-               "creditsUsed": 0, "expiresAt": _iso(job.created + CRAWL_KEEP_SECONDS), "next": None,
+               "creditsUsed": 0, "expiresAt": _iso(job.expires), "next": None,
                "data": job.data if job.status != "scraping" else []}
         if job.error:
             out["error"] = job.error
@@ -406,13 +520,13 @@ class Firecrawl:
         job = self._job(request)
         if job.task is not None and not job.task.done():
             job.task.cancel()
-        job.status = "cancelled" if job.status == "scraping" else job.status
+        job.end("cancelled")
         return {"success": True, "status": "cancelled"}
 
 
-def _client(request: Request) -> str:
-    """The token's client name, which TokenAuth put on the request (anyone, with no tokens)."""
-    return request.scope.get("state", {}).get("bilatu_client", "anonymous")
+def _owner(request: Request) -> str:
+    """Which token made the request (TokenAuth puts it on the request; anyone, with no tokens)."""
+    return request.scope.get("state", {}).get("bilatu_token_id", "anonymous")
 
 
 def _iso(when: float) -> str:
@@ -429,10 +543,15 @@ def register(mcp, state) -> Firecrawl:
             return _error(exc.status, str(exc))
         except TargetRefused as exc:
             return _error(400, str(exc))
-        except (httpx.HTTPError, RuntimeError) as exc:
-            # The exception's text can name internal backends: give only its kind.
-            detail = str(exc) if isinstance(exc, RuntimeError) and "not configured" in str(exc) else type(exc).__name__
-            return _error(502, f"a backend failed: {detail}")
+        except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            # The exception's text can name internal backends: it stays in the log.
+            log.info("firecrawl request failed: %s", type(exc).__name__)
+            if isinstance(exc, RuntimeError) and ("not configured" in str(exc) or "need a lane" in str(exc)):
+                return _error(501, "this server has no backend configured for that")
+            return _error(502, "a backend failed")
+        except Exception:
+            log.exception("firecrawl request failed")
+            return _error(500, "internal error")
 
     def post(path: str, handler, version: int):
         async def endpoint(request: Request) -> Response:

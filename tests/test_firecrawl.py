@@ -145,3 +145,140 @@ def test_blocked_page_is_an_error(tmp_path, monkeypatch):
         body = r.json()
         assert r.status_code in (403, 502) and body["success"] is False and body["error"]
         assert "secret" not in body["error"]
+
+
+def _app(tmp_path, monkeypatch, routes, tokens=f"hermes:{TOKEN}\n", **kw):
+    tok = tmp_path / "tokens"
+    tok.write_text(tokens)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **a: real(transport=transport(routes, []), **{k: v for k, v in a.items() if k != "transport"}))
+    return server.asgi_app(cfg(tokens_file=str(tok), **kw))
+
+
+def _wait(c, job, headers):
+    for _ in range(100):
+        s = c.get(f"/v2/crawl/{job}", headers=headers).json()
+        if s.get("status") != "scraping":
+            return s
+        time.sleep(0.05)
+    return s
+
+
+def test_crawls_belong_to_tokens_not_names(tmp_path, monkeypatch):
+    """Two tokens under one name are still two owners, for status and for cancel."""
+    from starlette.testclient import TestClient
+    app = _app(tmp_path, monkeypatch, ROUTES, tokens=f"hermes:{TOKEN}\nhermes:fc-rotated-789\n")
+    mine, theirs = {"Authorization": f"Bearer {TOKEN}"}, {"Authorization": "Bearer fc-rotated-789"}
+    with TestClient(app) as c:
+        r = c.get("/v2/crawl/x")
+        assert r.status_code == 401 and r.json() == {"success": False, "error": "unauthorized"}
+        assert c.get("/v1/search", params={"q": "x"}).status_code == 401
+        job = c.post("/v2/crawl", json={"url": "https://docs.example/"}, headers=mine).json()["id"]
+        assert c.get(f"/v2/crawl/{job}", headers=theirs).status_code == 404
+        assert c.delete(f"/v2/crawl/{job}", headers=theirs).status_code == 404
+        assert _wait(c, job, mine)["status"] == "completed"
+
+
+def test_errors_do_not_quote_backends(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    leak = "crw at http://crw.internal:3000 said: proxy user:hunter2"
+
+    def crw_fails(req):
+        return httpx.Response(500, json={"success": False, "error": leak})
+
+    def degoog_broken(req):
+        raise httpx.ConnectError(f"connect to {leak} failed")
+
+    routes = {("pia-crw", "/v1/scrape"): crw_fails, ("nord-crw", "/v1/scrape"): crw_fails,
+              ("pia-trawl", "/scrape"): crw_fails, ("nord-trawl", "/scrape"): crw_fails,
+              ("degoog", "/api/search"): degoog}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        r = c.post("/v2/scrape", json={"url": "https://example.org/h"}, headers=auth)
+        assert r.status_code in (403, 502) and "internal" not in r.text and "hunter2" not in r.text
+        r = c.post("/v2/search", json={"query": "hedgehog", "scrapeOptions": {"formats": ["markdown"]}}, headers=auth)
+        assert r.status_code == 200 and "internal" not in r.text and "hunter2" not in r.text
+        assert all(row["metadata"]["error"] for row in r.json()["data"]["web"])
+    routes[("degoog", "/api/search")] = degoog_broken
+    with TestClient(_app(tmp_path, monkeypatch, routes, searxng=None)) as c:
+        r = c.post("/v1/search", json={"query": "hedgehog"}, headers=auth)
+        assert r.status_code == 502 and r.json() == {"success": False, "error": "a backend failed"}
+    with TestClient(_app(tmp_path, monkeypatch, routes, degoog=None, searxng=None)) as c:
+        r = c.post("/v2/search", json={"query": "hedgehog"}, headers=auth)
+        assert r.status_code == 501 and "degoog" not in r.text.lower()
+
+
+def test_bad_options_are_400s(app):
+    from starlette.testclient import TestClient
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(app) as c:
+        for body in ({"query": "x", "sources": "web"}, {"query": "x", "sources": 123},
+                     {"query": "x", "sources": [5]}, {"query": "x", "scrapeOptions": "markdown"}):
+            r = c.post("/v2/search", json=body, headers=auth)
+            assert r.status_code == 400 and r.json()["success"] is False, body
+        many = {"url": "https://docs.example/", "includePaths": ["^/a"] * 21}
+        assert c.post("/v2/crawl", json=many, headers=auth).status_code == 400
+        long = {"url": "https://docs.example/", "excludePaths": ["a" * 201]}
+        assert c.post("/v2/crawl", json=long, headers=auth).status_code == 400
+        assert c.post("/v2/crawl", json={"url": "https://docs.example/", "scrapeOptions": []},
+                      headers=auth).status_code == 400
+
+
+def test_crawl_status_follows_crw(tmp_path, monkeypatch):
+    """A failed crw crawl is failed here; a links-only crawl carries no markdown; a page that
+    landed on a private address is dropped."""
+    from starlette.testclient import TestClient
+    long = "words of a docs page " * 20
+    state = {"status": "failed"}
+
+    def status(req):
+        return httpx.Response(200, json={"status": state["status"], "data": [
+            {"metadata": {"sourceURL": "https://docs.example/a", "url": "https://docs.example/a"},
+             "markdown": "# A\n\n[b](https://docs.example/b) " + long},
+            {"metadata": {"sourceURL": "https://docs.example/old", "url": "http://127.0.0.1/admin"},
+             "markdown": "# Admin\n\n" + long}]})
+
+    routes = dict(ROUTES)
+    routes[("pia-crw", "/v1/crawl/job1")] = status
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes, allow_private_targets=False)) as c:
+        start = c.post("/v2/crawl", json={"url": "https://93.184.215.14/"}, headers=auth)
+        assert start.status_code == 200, start.text
+        s = _wait(c, start.json()["id"], auth)
+        assert s["status"] == "failed" and s["error"]
+        state["status"] = "completed"
+        job = c.post("/v2/crawl", json={"url": "https://93.184.215.14/", "allowExternalLinks": True,
+                                        "scrapeOptions": {"formats": ["links"]}}, headers=auth).json()["id"]
+        s = _wait(c, job, auth)
+        assert s["status"] == "completed"
+        assert [d["metadata"]["url"] for d in s["data"]] == ["https://docs.example/a"]
+        assert "markdown" not in s["data"][0] and s["data"][0]["links"] == ["https://docs.example/b"]
+
+
+def test_cancel_reaches_crw(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    methods = []
+
+    def status(req):
+        methods.append(req.method)
+        if req.method == "DELETE":
+            return httpx.Response(200, json={"status": "cancelled"})
+        return httpx.Response(200, json={"status": "scraping", "data": []})
+
+    routes = dict(ROUTES)
+    routes[("pia-crw", "/v1/crawl/job1")] = status
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        job = c.post("/v2/crawl", json={"url": "https://docs.example/"}, headers=auth).json()["id"]
+        for _ in range(50):
+            if methods:
+                break
+            time.sleep(0.05)
+        assert c.delete(f"/v2/crawl/{job}", headers=auth).json() == {"success": True, "status": "cancelled"}
+        for _ in range(50):
+            if "DELETE" in methods:
+                break
+            time.sleep(0.05)
+        assert "DELETE" in methods
+        assert c.get(f"/v2/crawl/{job}", headers=auth).json()["status"] == "cancelled"
