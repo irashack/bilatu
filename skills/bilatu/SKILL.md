@@ -31,13 +31,19 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
 - **Respect the site.** Don't fetch many pages of one site in a burst; Bilatu paces requests per
   site, and a slower answer is better than a ban. Don't use the browser to log in, get past a
   paywall or submit forms on someone's behalf unless the person asked for exactly that.
-- **Keep context small.** `fetch` returns up to `max_chars` (default 30000). Ask for less on long
-  pages you only need to skim, and summarize instead of quoting whole pages.
+- **Read for the question.** Pass `fetch` the question you are reading the page for as `query`,
+  and `max_chars` (8000 is a good default; 15000 for a long reference page). You get the title, the
+  first paragraph and the sections that answer the question, in page order, with each gap marked
+  `[… 3 sections omitted …]`. When the answer may sit in an omitted part, fetch again with a
+  different `query` rather than the whole page. With `max_chars` and no `query`, you get the start
+  and end of the page. The result's `excerpt` says what was kept (`mode`, `chars_total`).
+- **Search snippets first.** A snippet often answers a simple fact; fetch only when it doesn't, or
+  to cite the source. Don't fetch the same URL twice in one task.
 - **Dates matter.** For anything current, check the page's date and say how fresh it is.
 
 ## Outside MCP
 
 Code you write or configure (a script, LangChain, LibreChat, Open WebUI) can use Bilatu as if
 it were Tavily: base URL `http://<bilatu>:8080`, a Bilatu token as the API key, then Tavily's
-`search`, `extract`, `crawl` and `map`. `GET /v1/search?q=` and `GET /v1/fetch?url=` are the
-plain REST forms. Never put the token in a command line or a file you commit.
+`search`, `extract`, `crawl` and `map`. `GET /v1/search?q=` and `GET /v1/fetch?url=&query=&max_chars=` are the
+plain REST forms; Firecrawl's `/v1/scrape` and `/v2/scrape` take `query` and `maxChars` too. Never put the token in a command line or a file you commit.

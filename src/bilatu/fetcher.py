@@ -12,7 +12,9 @@ from pathlib import Path
 
 import httpx
 
-from .backends import Crw, Page, Trawl, _scrub, html_text, judge
+from .backends import Crw, Page, Trawl, _scrub, html_text, judge, readable_chars
+from .htmlmd import html_markdown
+from .tidy import tidy
 from .config import Config, Lane
 from .guard import Pacer, TTLCache, check_landing, check_target, site_of
 
@@ -125,10 +127,16 @@ class Fetcher:
                 page = await Crw(lane.crw, self.client).scrape(url, raw=raw)
             else:
                 page = await Trawl(lane.trawl, self.client).scrape(url, proxy=lane.trawl_proxy(site))
-                if not raw and page.raw:
-                    page.markdown = html_to_text(page.raw)
+            if not raw and page.raw and not page.markdown:
+                page.markdown = html_markdown(page.raw)
+                if tool == "trawl" and (chars := readable_chars(page.markdown)) < 200:
+                    plain = html_text(page.raw)
+                    if readable_chars(plain) > chars:
+                        page.markdown = plain
         except (httpx.HTTPError, OSError) as exc:
             return Page(url, error=_scrub(f"{lane.name}/{tool} unreachable: {type(exc).__name__}"))
+        if not raw and not page.blocked and not page.error:
+            page.markdown = tidy(page.markdown)
         return self._judged(page, raw)
 
     def _judged(self, page: Page, raw: bool) -> Page:
