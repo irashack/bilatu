@@ -77,6 +77,27 @@ def test_long_table_rows_are_picked_with_header():
     assert len(text) <= 3000
 
 
+def test_long_table_with_a_caption_line_is_split():
+    # Wikipedia's GDP list: the caption sits right above the table with no blank line between.
+    rows = "\n".join(f"| Country{i} | {i * 1000} |" for i in range(400))
+    rows = rows.replace("| Country250 |", "| Germany |")
+    page = "Intro paragraph about GDP.\n\n" + "\n\n".join(
+        f"## Part {i}\n\nfiller text {i} " * 5 for i in range(5)) + \
+        "\n\n## Table\n\nGDP estimate by country\n| Country | GDP |\n| --- | --- |\n" + rows
+    for limit in (3000, 15000):
+        text, info = excerpt(page, "Germany GDP", limit)
+        assert "| Germany | 250000 |" in text
+        assert "GDP estimate by country\n| Country | GDP |\n| --- | --- |" in text
+        assert len(text) <= limit
+
+    from bilatu.excerpt import _table_rows
+    groups = list(_table_rows("GDP estimate by country\n| Country | GDP |\n| --- | --- |\n" + rows))
+    assert len(groups) > 1
+    for g in groups:
+        assert g.startswith("GDP estimate by country\n| Country | GDP |\n| --- | --- |\n| Country")
+        assert g.count("| --- | --- |") == 1
+
+
 def test_title_containing_h1_is_not_repeated():
     page = "# `json` — JSON encoder\n\nLead.\n\n" + "\n\n".join(f"## S{i}\n\n" + "word " * 300 for i in range(6))
     text, _ = excerpt(page, "word", 2000, title="json — JSON encoder — Python 3.15 documentation")

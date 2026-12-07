@@ -10,6 +10,7 @@ K1, B = 1.2, 0.75
 STOPWORDS = frozenset("a an and are as at be by for from how in is it of on or that the this to was what when where which with".split())
 HEADING = re.compile(r"^#{1,6}\s")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+TABLE_RULE = re.compile(r"\s*\|?[\s:|-]+\|?\s*")
 
 
 def _lines(text):
@@ -45,13 +46,17 @@ def _table_rows(block):
     """A long markdown table becomes groups of rows, each with the header repeated, so the rows
     that answer a question can be picked without the whole table."""
     lines = block.split("\n")
-    if (len(block) <= 2 * CHUNK_SIZE or len(lines) < 4 or not all(l.lstrip().startswith("|") for l in lines)
-            or not re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[1])):
+    # A caption line can sit right above the table ("GDP ... by country" on Wikipedia): it
+    # stays with the header, so every group carries it.
+    start = next((i for i in range(len(lines) - 1) if lines[i].lstrip().startswith("|")
+                  and TABLE_RULE.fullmatch(lines[i + 1])), None)
+    if (len(block) <= 2 * CHUNK_SIZE or start is None or len(lines) - start < 4
+            or not all(l.lstrip().startswith("|") for l in lines[start:])):
         yield block
         return
-    header = "\n".join(lines[:2])
+    header = "\n".join(lines[:start + 2])
     group, length = [], len(header)
-    for row in lines[2:]:
+    for row in lines[start + 2:]:
         if group and length + len(row) + 1 > CHUNK_SIZE:
             yield header + "\n" + "\n".join(group)
             group, length = [], len(header)
