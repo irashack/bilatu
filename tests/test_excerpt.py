@@ -63,3 +63,21 @@ def test_lead_after_opening_heading_is_kept():
     assert text.count("# Hedgehog care") == 1
     assert "Feed hedgehogs beetles" in text
     assert info["mode"] == "query" and len(text) <= 1500
+
+
+def test_long_table_rows_are_picked_with_header():
+    rows = "\n".join(f"| Country{i} | {i * 1000} |" for i in range(400))
+    rows = rows.replace("| Country250 |", "| Germany |")
+    page = "Intro paragraph about GDP.\n\n" + "\n\n".join(
+        f"## Part {i}\n\nfiller text {i} " * 5 for i in range(5)) + \
+        "\n\n## Table\n\n| Country | GDP |\n| --- | --- |\n" + rows
+    text, info = excerpt(page, "Germany GDP", 3000)
+    assert "| Germany | 250000 |" in text
+    assert "| Country | GDP |\n| --- | --- |" in text
+    assert len(text) <= 3000
+
+
+def test_title_containing_h1_is_not_repeated():
+    page = "# `json` — JSON encoder\n\nLead.\n\n" + "\n\n".join(f"## S{i}\n\n" + "word " * 300 for i in range(6))
+    text, _ = excerpt(page, "word", 2000, title="json — JSON encoder — Python 3.15 documentation")
+    assert text.startswith("# `json` — JSON encoder")

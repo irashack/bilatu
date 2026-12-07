@@ -11,6 +11,10 @@ NOISE = set(("cookie consent gdpr banner newsletter subscribe related recommende
 BLOCK = set("article aside blockquote div dl footer form h1 h2 h3 h4 h5 h6 header main nav ol p pre section table ul".split())
 
 
+# The share of the page's text a <main>/<article> must hold to be taken as the main content.
+MAIN_SHARE = 0.3
+
+
 @dataclass
 class Node:
     tag: str
@@ -95,10 +99,15 @@ def html_markdown(html: str) -> str:
     tree.feed(html.replace("\0", ""))
     tree.close()
     root = tree.body
-    if tree.candidates:
-        if len(tree.candidates) == 1 or any(n.tag != "article" or n.attrs.get("role") == "main"
-                                             for n in tree.candidates):
-            root = tree.candidates[0]
+    mains = [n for n in tree.candidates if n.tag != "article" or n.attrs.get("role") == "main"]
+    # Several <article>s and no <main>: a forum thread or a list of posts, so the whole body.
+    if mains or len(tree.candidates) == 1:
+        # The candidate with the most text: on recipe and news pages the first <article> is often
+        # a "related" card. One holding under MAIN_SHARE of the body's text is not the main part.
+        size = lambda n: len("".join(_raw(n).split()))
+        best = max(mains or tree.candidates, key=size)
+        if size(best) >= MAIN_SHARE * size(root):
+            root = best
     verbatim = []
 
     def render(node, depth=0):
