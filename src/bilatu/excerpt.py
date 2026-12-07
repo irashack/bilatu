@@ -1,0 +1,207 @@
+"""Page-local BM25 excerpts with deterministic, character-budgeted output."""
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+# Paragraph grouping target and BM25 saturation / length normalization.
+CHUNK_SIZE = 1200
+K1, B = 1.2, 0.75
+STOPWORDS = frozenset("a an and are as at be by for from how in is it of on or that the this to was what when where which with".split())
+HEADING = re.compile(r"^#{1,6}\s")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _lines(text):
+    """Yield offsets and structural lines, treating fenced content as opaque."""
+    offset = 0
+    fence = ""
+    for line in text.splitlines(True):
+        marker = FENCE.match(line)
+        blank = not fence and not line.strip()
+        heading = not fence and bool(HEADING.match(line))
+        if marker:
+            run = marker[1]
+            if not fence:
+                fence = run
+            elif run.startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+        yield offset, blank, heading
+        offset += len(line)
+
+
+def _blocks(text):
+    start = 0
+    for end, blank, _ in _lines(text):
+        if blank:
+            if block := text[start:end].strip():
+                yield block
+            start = end
+    if block := text[start:].strip():
+        yield block
+
+
+def _cut(text, size, tail=False):
+    if size <= 0:
+        return ""
+    if len(text) <= size:
+        return text
+    edge = len(text) - size if tail else size
+    for boundaries in (
+        (pos for pos, blank, _ in _lines(text) if blank),
+        (m.end() for m in re.finditer(r"\n", text)),
+        (m.start() for m in re.finditer(r"\s+", text)),
+    ):
+        if tail:
+            point = next((p for p in boundaries if edge <= p < len(text)), None)
+        else:
+            point = max((p for p in boundaries if 0 < p <= edge), default=None)
+        if point is not None:
+            return (text[point:] if tail else text[:point]).strip()
+    return (text[-size:] if tail else text[:size]).strip()
+
+
+def head_tail(markdown: str, max_chars: int) -> str:
+    if len(markdown) <= max_chars:
+        return markdown
+    marker = "[… {} characters omitted …]"
+    available = max(0, max_chars - len(marker.format(len(markdown))) - 4)
+    tail = _cut(markdown, available // 3, tail=True)
+    head = _cut(markdown, available - available // 3)
+    gap = marker.format(len(markdown) - len(head) - len(tail))
+    return "\n\n".join(filter(None, (head, gap, tail)))[:max(0, max_chars)]
+
+
+def _tokens(text):
+    text = re.sub(r"\]\([^)]*\)|https?://\S+", " ", text.lower())
+    for word in re.findall(r"[^\W_]+", text):
+        if len(word) <= 1 or word in STOPWORDS:
+            continue
+        if word.endswith("ies"):
+            word = word[:-3] + "y"
+        elif word.endswith(("ses", "xes", "zes", "ches", "shes")):
+            word = word[:-2]
+        elif word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        yield word
+
+
+@dataclass
+class Chunk:
+    text: str
+    headings: list[str]
+
+
+def _chunks(text, limit, headings):
+    sections = [0, *(pos for pos in headings if pos)] if len(headings) >= 3 else [0]
+    for start, end in zip(sections, [*sections[1:], len(text)]):
+        section = text[start:end].strip()
+        if not section:
+            continue
+        if len(headings) >= 3 and len(section) <= max(2000, limit // 3):
+            yield Chunk(section, [headings[start]] if start in headings else [])
+            continue
+        inherited = headings.get(start, "") if len(headings) >= 3 else ""
+        group = []
+        length = 0
+        for block in _blocks(section):
+            if group and length + len(block) > CHUNK_SIZE:
+                yield _group(group, inherited)
+                group, length = [], 0
+            group.append(block)
+            length += len(block) + 2
+        if group:
+            yield _group(group, inherited)
+
+
+def _group(blocks, inherited):
+    text = "\n\n".join(blocks)
+    titles = [text[pos:].split("\n", 1)[0] for pos, _, heading in _lines(text) if heading]
+    # One additional copy for visible headings, two for a heading on an earlier chunk.
+    if inherited and inherited not in titles:
+        titles.extend([inherited, inherited])
+    return Chunk(text, titles)
+
+
+def _rank(chunks, query):
+    counts = [Counter(_tokens("\n".join([chunk.text, *chunk.headings]))) for chunk in chunks]
+    lengths = [c.total() for c in counts]
+    average = sum(lengths) / len(counts) if counts else 0
+    scores = [0.0] * len(counts)
+    for term in sorted(set(_tokens(query))):
+        df = sum(term in c for c in counts)
+        if df:
+            idf = math.log1p((len(counts) - df + .5) / (df + .5))
+            for i, c in enumerate(counts):
+                tf = c[term]
+                scores[i] += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * lengths[i] / average))
+    return sorted((i for i, score in enumerate(scores) if score > 0), key=lambda i: (-scores[i], i))
+
+
+def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title: str = "") -> tuple[str, dict]:
+    total = len(markdown)
+    if max_chars is None or total <= max_chars:
+        return markdown, {"mode": "full", "chars_total": total}
+    limit = max(0, max_chars)
+    fallback = {"mode": "head_tail", "chars_total": total}
+    if not query.strip():
+        return head_tail(markdown, limit), fallback
+    headings = {}
+    for pos, _, heading in _lines(markdown):
+        if heading:
+            end = markdown.find("\n", pos)
+            headings[pos] = markdown[pos:end if end >= 0 else total].strip()
+    chunks = list(_chunks(markdown, limit, headings))
+    ranked = _rank(chunks, query)
+    if not ranked:
+        return head_tail(markdown, limit), {**fallback, "no_match": True}
+
+    first_heading = next(iter(headings.values()), "").strip("# ").casefold()
+    title_line = "# " + title.strip() if title.strip() and first_heading != title.strip().casefold() else ""
+    # The lead is the first paragraph; a page that opens with headings keeps them with it.
+    lead_blocks = []
+    for block in _blocks(chunks[0].text):
+        lead_blocks.append(block)
+        if not HEADING.match(block) or len(lead_blocks) == 3:
+            break
+    lead = "\n\n".join(lead_blocks)
+    if len(lead) > limit // 4:
+        prefix = lead[:limit // 4]
+        sentences = list(re.finditer(r"[.!?](?=\s|$)", prefix))
+        lead = prefix[:sentences[-1].end()] if sentences else _cut(lead, limit // 4)
+    pieces = {0: lead}
+
+    def render():
+        out = [title_line] if title_line else []
+        previous = -1
+        for index in [*sorted(pieces), len(chunks)]:
+            gap = index - previous - 1
+            if gap:
+                out.append(f"[… {gap} section{'s' if gap != 1 else ''} omitted …]")
+            if index in pieces and pieces[index]:
+                out.append(pieces[index])
+            previous = index
+        return "\n\n".join(out)
+
+    kept = 0
+    for i in ranked:
+        part = chunks[i].text
+        if i == 0 and part == lead:
+            continue
+        pieces[i] = part
+        excess = len(render()) - limit
+        if excess <= 0:
+            kept += 1
+            continue
+        if i == ranked[0] and (short := _cut(part, len(part) - excess)):
+            pieces[i] = short if i or len(short) > len(lead) else lead
+            kept += int(i != 0 or pieces[i] != lead)
+            break
+        if i:
+            del pieces[i]
+        else:
+            pieces[0] = lead
+        if i == ranked[0]:
+            break
+    return render()[:limit], {"mode": "query", "chars_total": total,
+                              "sections_total": len(chunks), "sections_kept": kept}

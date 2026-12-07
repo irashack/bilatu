@@ -25,7 +25,9 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import Crw, html_text, judge
+from .backends import Crw, judge
+from .excerpt import excerpt
+from .htmlmd import html_markdown
 from .guard import TargetRefused, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.firecrawl")
@@ -217,7 +219,8 @@ class Firecrawl:
             raise FirecrawlError(400, "the body must be a JSON object")
         return body
 
-    async def document(self, url: str, formats: list[str], timeout: float, fresh: bool = False) -> dict:
+    async def document(self, url: str, formats: list[str], timeout: float, fresh: bool = False,
+                       excerpt_requested: bool = False) -> dict:
         """One page as a Firecrawl document. Raises FirecrawlError or TargetRefused when no lane
         returned it."""
         want_raw = any(f in formats for f in ("html", "rawHtml"))
@@ -245,7 +248,7 @@ class Firecrawl:
         md_page = await read(False) if want_md else None
         raw_page = md_page if want_raw and md_page and md_page.raw else (await read(True) if want_raw else None)
         page = md_page or raw_page
-        markdown = (md_page.markdown or html_text(md_page.raw)) if md_page else ""
+        markdown = (md_page.markdown or html_markdown(md_page.raw)) if md_page else ""
         raw = raw_page.raw if raw_page else (md_page.raw if md_page else "")
         landed = page.landed or page.url
         doc: dict = {}
@@ -257,7 +260,7 @@ class Firecrawl:
             doc["rawHtml"] = raw
         if "links" in formats:
             doc["links"] = links_of(markdown, raw, landed)
-        meta = {"title": title_of(markdown, raw), "sourceURL": url, "url": landed,
+        meta = {"title": (page.title if excerpt_requested else "") or title_of(markdown, raw), "sourceURL": url, "url": landed,
                 "statusCode": page.status or 200}
         if desc := _meta(raw, "description", "og:description"):
             meta["description"] = desc
@@ -278,7 +281,18 @@ class Firecrawl:
             url = "https://" + url
         formats, unsupported = formats_of(body)
         timeout = _timeout_seconds(body, 60000 if version == 2 else 30000)
-        doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0)
+        requested = any(key in body for key in ("query", "maxChars", "max_chars"))
+        query = body.get("query", "")
+        limit = body.get("maxChars", body.get("max_chars", self.cfg.max_chars))
+        if not isinstance(query, str) or type(limit) is not int or limit <= 0:
+            raise FirecrawlError(400, "query must be a string and maxChars a positive integer")
+        if requested and "markdown" not in formats:
+            formats.append("markdown")
+        doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0,
+                                  excerpt_requested=requested)
+        if requested:
+            doc["markdown"], doc["excerpt"] = excerpt(doc["markdown"], query, min(limit, self.cfg.max_chars),
+                                                      doc["metadata"]["title"])
         out: dict = {"success": True, "data": doc}
         ignored = unsupported + [k for k in ("actions", "jsonOptions", "extract", "location") if body.get(k)]
         if ignored:

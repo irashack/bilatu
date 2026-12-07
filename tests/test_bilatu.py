@@ -412,3 +412,34 @@ async def test_fetch_deadline_counts_the_wait_for_the_site():
     f2.pacer._last["paced.example"] = time.monotonic()
     await f2.fetch("https://paced.example/")
     assert not f2.pacer._locks["paced.example"].locked()
+
+
+async def test_mcp_fetch_excerpt(monkeypatch):
+    from bilatu.backends import Page
+    mcp, state = server.build(cfg(max_chars=180))
+    page = Page("https://example.org", markdown="Intro\n\n## First\n" + "text " * 90 +
+                "\n\n## Quartz\nAnswer\n\n## Last\nLast.", title="Guide")
+
+    async def read(url, fresh=False):
+        return page
+
+    monkeypatch.setattr(state.fetcher, "fetch", read)
+    args = {"url": page.url}
+    plain = json.loads((await mcp.call_tool("fetch", args)).content[0].text)
+    assert plain == {"url": page.url, "ok": True, "via": "", "status": 0,
+                     "markdown": server._clip(page.markdown, 180)}
+    focused = json.loads((await mcp.call_tool("fetch", dict(args, query="quartz", max_chars=140))).content[0].text)
+    assert focused["title"] == "Guide" and focused["excerpt"]["mode"] == "query"
+    assert "Answer" in focused["markdown"] and len(focused["markdown"]) <= 140
+
+
+def test_rest_fetch_excerpt(tmp_path, monkeypatch):
+    md = "Intro\n\n## First\n" + "text " * 90 + "\n\n## Quartz\nAnswer\n\n## Last\nLast."
+    url = "https://example.org"
+    with make_client(tmp_path, monkeypatch, {("pia-crw", "/v1/scrape"): crw_ok(md)}, tokens=False) as client:
+        plain = client.get("/v1/fetch", params={"url": url}).json()
+        assert plain == {"url": url, "ok": True, "status": 200, "via": "pia/crw/http", "markdown": md}
+        focused = client.get("/v1/fetch", params={"url": url, "query": "quartz", "max_chars": 140}).json()
+        assert focused["excerpt"]["mode"] == "query" and "Answer" in focused["markdown"]
+        for bad in ("abc", "-2", "2.5"):
+            assert client.get("/v1/fetch", params={"url": url, "max_chars": bad}).status_code == 400

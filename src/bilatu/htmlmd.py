@@ -1,0 +1,161 @@
+"""Extract readable Markdown from a browser's HTML using the standard parser."""
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+
+VOID = set("area base br col embed hr img input link meta param source track wbr".split())
+DROP = set("script style noscript svg template head iframe form button nav header footer aside dialog".split())
+ROLES = set("navigation banner contentinfo complementary dialog search".split())
+NOISE = set(("cookie consent gdpr banner newsletter subscribe related recommended share sharing social "
+             "breadcrumb sidebar footer header navbar nav menu promo advert ad ads popup modal").split())
+BLOCK = set("article aside blockquote div dl footer form h1 h2 h3 h4 h5 h6 header main nav ol p pre section table ul".split())
+
+
+@dataclass
+class Node:
+    tag: str
+    attrs: dict = field(default_factory=dict)
+    children: list = field(default_factory=list)
+    visible: bool = True
+
+
+class Tree(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.root = Node("")
+        self.stack = [self.root]
+        self.candidates = []
+        self.body = self.root
+
+    def handle_starttag(self, tag, attrs):
+        # Close optional end tags within their own containing list or table.
+        if tag in BLOCK or tag in {"li", "tr", "td", "th", "dd", "dt"}:
+            targets, stops = {"p"}, BLOCK - {"p"}
+            if tag == "li":
+                targets, stops = {"li"}, {"ul", "ol"}
+            elif tag in {"dt", "dd"}:
+                targets, stops = {"dt", "dd"}, {"dl"}
+            elif tag in {"tr", "td", "th"}:
+                targets = {"tr"} if tag == "tr" else {"td", "th"}
+                stops = {"table"} if tag == "tr" else {"tr", "table"}
+            for i in range(len(self.stack) - 1, 0, -1):
+                ancestor = self.stack[i].tag
+                if ancestor in targets:
+                    del self.stack[i:]
+                    break
+                if ancestor in stops:
+                    break
+        attrs = dict(attrs)
+        node = Node(tag, attrs)
+        role = (attrs.get("role") or "").lower()
+        names = (attrs.get("id") or "") + " " + (attrs.get("class") or "")
+        dropped = (tag in DROP or role in ROLES or "hidden" in attrs
+                   or (attrs.get("aria-hidden") or "").lower() == "true"
+                   or NOISE.intersection(re.split(r"[\W_]+", names.lower())))
+        node.visible = self.stack[-1].visible and not dropped
+        if node.visible:
+            self.stack[-1].children.append(node)
+            if tag == "body":
+                self.body = node
+            if tag in {"main", "article"} or role == "main":
+                self.candidates.append(node)
+        if tag not in VOID:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if self.stack[-1].visible:
+            self.stack[-1].children.append(data)
+
+
+def _descendants(node):
+    for child in node.children:
+        if isinstance(child, Node):
+            yield child
+            yield from _descendants(child)
+
+
+def _raw(node):
+    if isinstance(node, str):
+        return node
+    return "".join(_raw(c) for c in node.children)
+
+
+def html_markdown(html: str) -> str:
+    tree = Tree()
+    tree.feed(html.replace("\0", ""))
+    tree.close()
+    root = tree.body
+    if tree.candidates:
+        if len(tree.candidates) == 1 or any(n.tag != "article" or n.attrs.get("role") == "main"
+                                             for n in tree.candidates):
+            root = tree.candidates[0]
+    verbatim = []
+
+    def render(node, depth=0):
+        if isinstance(node, str):
+            return re.sub(r"\s+", " ", node)
+        tag = node.tag
+        if tag == "pre":
+            lang = ""
+            for element in (node, *_descendants(node)):
+                match = re.search(r"(?:^|\s)language-([^\s]+)", element.attrs.get("class") or "")
+                if match:
+                    lang = match[1]
+                    break
+            code = _raw(node)
+            verbatim.append("```" + lang + "\n" + code + ("" if code.endswith("\n") else "\n") + "```")
+            return f"\n\n\0{len(verbatim)-1}\0\n\n"
+        if tag == "table":
+            rows = []
+            for row in _descendants(node):
+                if row.tag == "tr":
+                    cells = [" ".join(render(c).split()).replace("|", r"\|") for c in row.children
+                             if isinstance(c, Node) and c.tag in {"td", "th"}]
+                    if cells:
+                        rows.append(cells)
+            if not rows:
+                return ""
+            width = max(map(len, rows))
+            rows.insert(1, ["---"] * width)
+            return "\n\n" + "\n".join("| " + " | ".join(row + [""] * (width - len(row))) + " |"
+                                        for row in rows) + "\n\n"
+        if tag in {"ul", "ol"}:
+            marker = "- " if tag == "ul" else "1. "
+            items = ["  " * depth + marker + render(c, depth + 1).strip() for c in node.children
+                     if isinstance(c, Node) and c.tag == "li"]
+            return ("\n" if depth else "\n\n") + "\n".join(items) + ("\n" if depth else "\n\n")
+        content = "".join(render(c, depth) for c in node.children)
+        value = content.strip()
+        if tag == "br":
+            return "\n"
+        if re.fullmatch("h[1-6]", tag):
+            return "\n\n" + "#" * int(tag[1]) + " " + value + "\n\n"
+        if tag in BLOCK or tag == "body":
+            if tag == "blockquote":
+                value = "\n".join("> " + line for line in value.splitlines())
+            return "\n\n" + value + "\n\n"
+        if tag in {"dt", "dd"}:
+            return value + "\n"
+        if tag == "a":
+            href = (node.attrs.get("href") or "").strip()
+            if value and href and not href.lower().startswith("javascript:"):
+                return f"[{value}]({href})"
+        wrappers = {"b": "**", "strong": "**", "i": "*", "em": "*", "code": "`"}
+        if tag in wrappers and value:
+            return wrappers[tag] + value + wrappers[tag]
+        return content
+
+    text = re.sub(r"[^\S\n]+(?=\n)", "", render(root))
+    text = re.sub(r"(?<=\S) {2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return re.sub("\0([0-9]+)\0", lambda m: verbatim[int(m[1])], text)

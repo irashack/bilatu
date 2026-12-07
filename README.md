@@ -148,7 +148,7 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 | Tool | Does |
 |---|---|
 | `search(query, limit, fresh)` | Results with title, URL, snippet and engines |
-| `fetch(url, fresh, max_chars)` | The page as markdown, or why every lane refused it |
+| `fetch(url, fresh, max_chars, query)` | The page as markdown (or the sections that answer `query`), or why every lane refused it |
 | `crawl(url, limit, depth)` / `map_site(url)` | Several pages of a site / its links |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_screenshot`, `browse_close` | A real browser tab |
 
@@ -160,6 +160,14 @@ REST (for apps):
 | `GET /v1/fetch?url=` | JSON with `markdown`, or `blocked`/`error`/`tried` and status 502 |
 | `GET /v1/raw?url=` | The page as the site sent it, with its content type. A feed reader can subscribe to `…/v1/raw?url=<feed>` |
 | `GET /healthz` | Liveness, no token |
+
+Fetched Markdown pages are tidied to drop skip links, share and ad lines, empty-alt images, menu link farms, copy-button text, and empty or link-only "related" sections.
+
+For MCP `fetch` and REST `GET /v1/fetch`, pass `query` (the question you are reading the page for)
+and `max_chars` (for example, `8000`) to receive matching sections in page order with gaps marked.
+With just a character limit, Bilatu keeps the start and end of the page. Firecrawl-compatible
+`POST /v1/scrape` and `/v2/scrape` accept the same options in JSON as `query` and `maxChars`
+(`max_chars` also works). The response includes an `excerpt` field describing the selection.
 
 Tavily-compatible (for apps and agent frameworks that already speak Tavily: LibreChat,
 LangChain, Open WebUI, the `tavily-python` and `@tavily/core` clients and the like). Set the

@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse, Response
 from . import __version__
 from .backends import Camofox, Crw, Degoog, SearXNG
 from .config import Config
+from .excerpt import excerpt
 from .fetcher import Fetcher
 from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
 
@@ -23,7 +24,7 @@ log = logging.getLogger("bilatu")
 
 INSTRUCTIONS = """Bilatu searches the web and reads pages for you.
 - search: find pages; returns titles, URLs and snippets from several engines.
-- fetch: read one URL as markdown. It tries several exits and tools; when a site refuses every
+- fetch: pass query (your question) and max_chars (e.g. 8000) for relevant sections in page order. It tries several exits and tools; when a site refuses every
   one, the result says so - do not retry it in a loop, use another source.
 - crawl / map_site: several pages of one site, or its list of links (robots.txt is obeyed).
 - browse_*: a real browser for pages that need clicks or typing; element refs (e12) come from the
@@ -163,16 +164,27 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     async def search(query: str, limit: int = 8, fresh: bool = False) -> list[dict]:
         return await do_search(query, limit, fresh)
 
-    @mcp.tool(description="Read one web page as markdown. `fresh` skips the cache. When every exit is "
+    def excerpt_fields(page, query, max_chars):
+        limit = min(max_chars or cfg.max_chars, cfg.max_chars)
+        text, info = excerpt(page.markdown or page.raw, query, limit, page.title)
+        return {"markdown": text, "excerpt": info, **({"title": page.title} if page.title else {})}
+
+    @mcp.tool(description="Pass query (the question you are reading the page for) and max_chars (e.g. 8000) "
+                          "to return only the sections that answer it, in page order, with gaps marked. "
+                          "Without a query, max_chars keeps the start and end of the page. "
+                          "Read one web page as markdown. `fresh` skips the cache. When every exit is "
                           "refused the result says blocked: use another source instead of retrying.")
-    async def fetch(url: str, fresh: bool = False, max_chars: int = 30000) -> dict:
+    async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "") -> dict:
         try:
             page = await state.fetcher.fetch(url, fresh=fresh)
         except TargetRefused as exc:
             return {"url": url, "ok": False, "error": str(exc)}
         out = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
         if page.ok:
-            out["markdown"] = _clip(page.markdown or page.raw, min(max_chars, cfg.max_chars))
+            if query or max_chars is not None:
+                out.update(excerpt_fields(page, query, max_chars))
+            else:
+                out["markdown"] = _clip(page.markdown or page.raw, min(30000, cfg.max_chars))
         else:
             out.update(blocked=page.blocked, error=page.error, tried=page.tried)
         return out
@@ -265,6 +277,13 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
 
     @mcp.custom_route("/v1/fetch", methods=["GET"])
     async def rest_fetch(request: Request) -> Response:
+        params = request.query_params
+        try:
+            limit = int(params["max_chars"]) if "max_chars" in params else None
+            if limit is not None and limit <= 0:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "max_chars must be a positive integer"}, status_code=400)
         url = request.query_params.get("url", "")
         try:
             page = await state.fetcher.fetch(url, fresh=request.query_params.get("fresh") == "1")
@@ -272,7 +291,10 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
         body = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
         if page.ok:
-            body["markdown"] = page.markdown or page.raw
+            if "query" in params or limit is not None:
+                body.update(excerpt_fields(page, params.get("query", ""), limit))
+            else:
+                body["markdown"] = page.markdown or page.raw
             return JSONResponse(body)
         body.update(blocked=page.blocked, error=page.error, tried=page.tried)
         return JSONResponse(body, status_code=502)

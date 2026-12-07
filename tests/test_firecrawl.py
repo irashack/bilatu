@@ -282,3 +282,14 @@ def test_cancel_reaches_crw(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert "DELETE" in methods
         assert c.get(f"/v2/crawl/{job}", headers=auth).json()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("version,key", [(1, "maxChars"), (2, "max_chars")])
+def test_scrape_excerpt(app, version, key):
+    from starlette.testclient import TestClient
+    with TestClient(app) as client:
+        response = client.post(f"/v{version}/scrape", headers={"Authorization": f"Bearer {TOKEN}"},
+                               json={"url": "https://example.org", "query": "diet", key: 200})
+        doc = response.json()["data"]
+        assert doc["excerpt"]["mode"] == "query" and len(doc["markdown"]) <= 200
+        assert doc["metadata"]["title"] == "Hedgehogs"

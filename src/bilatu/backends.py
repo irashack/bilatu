@@ -1,6 +1,7 @@
 """Thin clients for the services Bilatu sits on: Degoog, crw, trawl and camofox-browser."""
 from __future__ import annotations
 
+import html as html_lib
 import re
 from dataclasses import dataclass, field
 
@@ -50,6 +51,7 @@ class Page:
     blocked: bool = False
     error: str = ""
     tried: list[str] = field(default_factory=list)
+    title: str = ""
 
     @property
     def ok(self) -> bool:
@@ -208,7 +210,7 @@ class Crw:
         meta = data.get("metadata") or {}
         status = int(meta.get("statusCode") or meta.get("status_code") or r.status_code or 0)
         error = "" if d.get("success", r.is_success) else _scrub(str(d.get("error") or f"crw answered {r.status_code}"))
-        page = Page(url, status=status, markdown=data.get("markdown") or "",
+        page = Page(url, status=status, title=str(meta.get("title") or ""), markdown=data.get("markdown") or "",
                     raw=data.get("rawHtml") or data.get("html") or "",
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
                     via=f"crw/{meta.get('renderedWith') or meta.get('renderer') or '?'}", error=error[:300],
@@ -294,7 +296,9 @@ class Trawl:
         html = d.get("html") or d.get("content") or ""
         status = int(d.get("status") or d.get("statusCode") or r.status_code or 0)
         error = "" if html else _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}"))
-        page = Page(url, status=status, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
+        match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", html, re.I | re.S)
+        title = " ".join(html_lib.unescape(match[1]).split()) if match else ""
+        page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
                     landed=str(d.get("url") or ""))
         page.blocked = bool(error) or looks_blocked(status, html)
         if page.blocked:
