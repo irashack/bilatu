@@ -35,10 +35,30 @@ def _blocks(text):
     for end, blank, _ in _lines(text):
         if blank:
             if block := text[start:end].strip():
-                yield block
+                yield from _table_rows(block)
             start = end
     if block := text[start:].strip():
+        yield from _table_rows(block)
+
+
+def _table_rows(block):
+    """A long markdown table becomes groups of rows, each with the header repeated, so the rows
+    that answer a question can be picked without the whole table."""
+    lines = block.split("\n")
+    if (len(block) <= 2 * CHUNK_SIZE or len(lines) < 4 or not all(l.lstrip().startswith("|") for l in lines)
+            or not re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[1])):
         yield block
+        return
+    header = "\n".join(lines[:2])
+    group, length = [], len(header)
+    for row in lines[2:]:
+        if group and length + len(row) + 1 > CHUNK_SIZE:
+            yield header + "\n" + "\n".join(group)
+            group, length = [], len(header)
+        group.append(row)
+        length += len(row) + 1
+    if group:
+        yield header + "\n" + "\n".join(group)
 
 
 def _cut(text, size, tail=False):
@@ -156,8 +176,11 @@ def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title:
     if not ranked:
         return head_tail(markdown, limit), {**fallback, "no_match": True}
 
-    first_heading = next(iter(headings.values()), "").strip("# ").casefold()
-    title_line = "# " + title.strip() if title.strip() and first_heading != title.strip().casefold() else ""
+    # The page's own H1 often sits inside its <title> ("json — Python 3.15 documentation").
+    plain = lambda t: " ".join(re.sub(r"[`*_\\]", "", t).split()).casefold()
+    first_heading = plain(next(iter(headings.values()), "").lstrip("#"))
+    wanted = plain(title)
+    title_line = "# " + title.strip() if wanted and not (first_heading and first_heading in wanted) else ""
     # The lead is the first paragraph; a page that opens with headings keeps them with it.
     lead_blocks = []
     for block in _blocks(chunks[0].text):

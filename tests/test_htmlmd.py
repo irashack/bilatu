@@ -22,3 +22,11 @@ def test_verbatim():
     code = "  first  \n\n\n    second & third\n"
     assert html_markdown('<pre><code class="language-python">' + code + "</code></pre>") == (
         "```python\n" + code + "```")
+
+
+def test_largest_article_wins_over_related_card():
+    from bilatu.htmlmd import html_markdown
+    card = '<article><a href="/r1">Other recipe</a> <a href="/r2">Another</a></article>'
+    body = "<article><h1>Cookies</h1>" + "<p>Cream the butter and sugar until fluffy. </p>" * 30 + "</article>"
+    md = html_markdown(f"<html><body>{card}<main>{body}</main></body></html>")
+    assert "Cream the butter" in md and "Other recipe" not in md
