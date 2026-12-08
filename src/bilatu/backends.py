@@ -352,6 +352,7 @@ class Camofox:
         self.user = user or self.USER
         # camofox-browser's API key (CAMOFOX_API_KEY), sent on every call.
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        self.pdf_source = ""
 
     async def _post(self, path: str, body: dict, timeout: float = 60) -> dict:
         r = await self.client.post(f"{self.base}{path}", json={"userId": self.user, **body},
@@ -454,67 +455,100 @@ class Camofox:
             raise RuntimeError(str((size or {}).get("error") if isinstance(size, dict) else "no PDF in the tab"))
         cap = (max_bytes + 2) // 3 * 4
         length = size.get("length")
-        if not isinstance(length, int) or not 0 < length <= cap:
+        if type(length) is not int or not 0 < length <= cap:
             raise RuntimeError("the tab reported an impossible PDF size")
-        chunks, got = [], 0
-        for offset in range(0, length, PDF_CHUNK):
-            part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})", timeout_ms)
-            if not isinstance(part, str) or len(part) > PDF_CHUNK:
-                raise RuntimeError("the PDF went away while it was read")
-            got += len(part)
-            if got > cap:
-                raise RuntimeError("the PDF grew while it was read")
-            chunks.append(part)
+        chunks = []
         try:
-            await self.evaluate(tab, "delete window.__bilatuPdf, true", 5000)
-        except (httpx.HTTPError, RuntimeError):
-            pass
+            for offset in range(0, length, PDF_CHUNK):
+                part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})",
+                                           timeout_ms)
+                if not isinstance(part, str) or len(part) != min(PDF_CHUNK, length - offset):
+                    raise RuntimeError("the PDF changed while it was read")
+                chunks.append(part)
+        finally:
+            try:
+                await asyncio.shield(self.evaluate(tab, "delete window.__bilatuPdf, true", 5000))
+            except (httpx.HTTPError, RuntimeError):
+                pass
         data = base64.b64decode("".join(chunks), validate=True)
         if len(data) > max_bytes:
             raise RuntimeError(f"the PDF is over {max_bytes} bytes")
+        # Where the bytes came from ("pdfjs" or "fetch"), for the live test.
+        self.pdf_source = str(size.get("source") or "")
         return data, str(size.get("url") or "")
 
 
 # Base64 characters per evaluate call: well under camofox-browser's 1 MiB result cap.
 PDF_CHUNK = 700_000
-# Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, or {error}.
+# Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, where it came from and
+# the URL, or {error}. Camoufox runs this in an isolated world that sees the page through Xrays,
+# and reading a page-made typed array's elements over an Xray throws ("Accessing TypedArray data
+# over Xrays is slow, and forbidden", homelab-ops #5972). So no element of a Uint8Array is read
+# here: the bytes go into this world's Blob (its constructor copies them natively), FileReader
+# encodes it, and only strings and numbers cross. Sizes come from native getters (byteLength,
+# Blob size), which a page cannot override through an Xray; Python checks them all again.
+# If pdf.js's copy cannot be read, the URL is fetched again in the page, streamed under the cap.
 PDF_LOAD = r"""(async () => {
   const max = MAX_BYTES;
-  let bytes = null;
+  const encode = async (blob, want) => {
+    if (blob.size !== want) throw new Error('the PDF is ' + blob.size + ' bytes, not ' + want);
+    const url = await new Promise((ok, fail) => {
+      const r = new FileReader();
+      r.onload = () => ok(String(r.result));
+      r.onerror = () => fail(r.error || new Error('FileReader failed'));
+      r.readAsDataURL(blob);
+    });
+    const comma = url.indexOf(',');
+    if (comma < 0) throw new Error('FileReader gave no data');
+    return url.slice(comma + 1);
+  };
+  const done = (b64, source) => {
+    // Always written afresh: a value the page left there is never read.
+    window.__bilatuPdf = b64;
+    return {length: b64.length, source: source, url: location.href};
+  };
+  const msg = e => String(e && e.message || e).slice(0, 120);
+  let why = '';
   try {
     const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
     for (let i = 0; app && !app.pdfDocument && i < 40; i++) await new Promise(r => setTimeout(r, 250));
     if (app && app.pdfDocument) {
       const info = await app.pdfDocument.getDownloadInfo();
-      if (!info || !(info.length > 0)) throw new Error('unknown size');
-      if (info.length > max) return {error: 'the PDF is ' + info.length + ' bytes, over ' + max};
-      bytes = await app.pdfDocument.getData();
+      const size = Number(info && info.length);
+      if (!(size > 0)) throw new Error('unknown size');
+      if (size > max) return {error: 'the PDF is ' + size + ' bytes, over ' + max};
+      const data = await app.pdfDocument.getData();
+      if (!ArrayBuffer.isView(data)) throw new Error('pdf.js gave no bytes');
+      const n = data.byteLength;
+      if (n > max) return {error: 'the PDF is ' + n + ' bytes, over ' + max};
+      if (!(n > 0)) throw new Error('pdf.js gave no bytes');
+      return done(await encode(new Blob([data]), n), 'pdfjs');
     }
-  } catch (e) { bytes = null; }
-  if (!bytes) {
+    why = 'no pdf.js document';
+  } catch (e) { why = msg(e); }
+  try {
     // location.href is where redirects already led: another redirect is refused, not followed.
     const r = await fetch(location.href, {credentials: 'include', redirect: 'error'});
-    if (!r.ok) return {error: 'the PDF answered ' + r.status};
-    if (Number(r.headers.get('content-length') || 0) > max) return {error: 'the PDF is over ' + max + ' bytes'};
+    if (!r.ok || !r.body) {
+      if (r.body) r.body.cancel().catch(() => {});
+      return {error: 'the PDF answered ' + r.status + ' (pdf.js: ' + why + ')'};
+    }
+    if (Number(r.headers.get('content-length') || 0) > max) {
+      r.body.cancel().catch(() => {});
+      return {error: 'the PDF is over ' + max + ' bytes'};
+    }
     const reader = r.body.getReader(), parts = [];
     let n = 0;
     for (;;) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      n += value.length;
-      if (n > max) { reader.cancel(); return {error: 'the PDF is over ' + max + ' bytes'}; }
+      const {done: end, value} = await reader.read();
+      if (end) break;
+      n += value.byteLength;
+      if (n > max) { reader.cancel().catch(() => {}); return {error: 'the PDF is over ' + max + ' bytes'}; }
       parts.push(value);
     }
-    bytes = new Uint8Array(n);
-    let at = 0;
-    for (const p of parts) { bytes.set(p, at); at += p.length; }
-  }
-  if (bytes.length > max) return {error: 'the PDF is ' + bytes.length + ' bytes, over ' + max};
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  // Always written afresh: a value the page left there is never read.
-  window.__bilatuPdf = btoa(s);
-  return {length: window.__bilatuPdf.length, url: location.href};
+    if (n === 0) return {error: 'the PDF was empty (pdf.js: ' + why + ')'};
+    return done(await encode(new Blob(parts), n), 'fetch');
+  } catch (e) { return {error: 'pdf.js: ' + why + '; fetch: ' + msg(e)}; }
 })()"""
 
 # Accessibility-snapshot roles that are controls, not text.
