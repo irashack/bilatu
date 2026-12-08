@@ -53,6 +53,7 @@ jobs:
             tar --exclude-from=.containerignore -cf - . | \
               docker buildx build --platform linux/amd64 --file Containerfile --tag "$test_image" --load -
             docker run --rm "$test_image" rerank-check
+            docker run --rm "$test_image" ocr-check
 
             # Buildx does not read .containerignore; filter its tar context explicitly.
             # Pure Python: each platform builds from its own base image.

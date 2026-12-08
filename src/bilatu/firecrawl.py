@@ -240,6 +240,8 @@ class Firecrawl:
                 log.info("firecrawl scrape of %s failed: %s", site_of(url), page.error)
                 if page.blocked:
                     raise FirecrawlError(403, "the site blocked every lane")
+                if page.reason == "pdf_scanned":
+                    raise FirecrawlError(422, "a scanned PDF with no text layer, and OCR did not read it")
                 if "out of time" in (page.error or ""):
                     raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
                 raise FirecrawlError(502, "no lane returned the page")

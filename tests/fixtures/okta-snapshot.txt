@@ -1,0 +1,231 @@
+- link "Skip to Navigation" [e1]:
+  - /url: javascript:void(0);
+- link "Skip to Main Content" [e2]:
+  - /url: javascript:void(0);
+- link "System Status" [e3]:
+  - /url: https://status.okta.com
+- link "Announcements Announcements" [e4]:
+  - /url: /help/s/announcement-center
+- text: Search Search Select Language
+- button "Language Select Language" [e5]
+- navigation:
+  - link "Okta" [e6]:
+    - /url: /help/s/
+  - list:
+    - listitem:
+      - button "Knowledge Base" [e7]
+    - listitem:
+      - button "Documentation" [e8]
+    - listitem:
+      - button "Community" [e9]
+    - listitem:
+      - button "Resources" [e10]
+    - listitem:
+      - button "Learning" [e11]
+    - listitem:
+      - button "Get Support" [e12]
+  - button "Log in" [e13]
+- link "Home" [e14]:
+  - /url: /help/s/
+- link "Knowledge Base" [e15]:
+  - /url: /help/s/knowledge
+- main:
+  - heading "Okta Launches In-Line Detection of Known Phishing Infrastructure" [level=1]
+  - img
+  - paragraph:
+    - strong: "Last Updated:"
+    - time: Dec 4, 2026
+  - text: Okta Identity Engine Identity Threat Protection
+  - heading [level=2]
+  - paragraph: As of December 7, 2026, Okta is stepping up the use of our world-class threat intelligence capabilities to provide a default level of threat protection in Okta Identity Engine.
+  - paragraph
+  - paragraph: As a result of this new feature, a set of highly curated threat detections will now be applied in-line in all production Okta Identity Engine orgs. Customers will be able to opt out of this service if they wish.
+  - paragraph
+  - heading "How Okta Threat Intelligence Detections Work" [level=2]
+  - paragraph: Sign-in requests from malicious infrastructure previously flagged by Okta Threat Intelligence will be blocked at the point of authentication. Further, if a user session was already established prior to the detection, the user’s IdP (Okta) session will be terminated.
+  - paragraph
+  - paragraph: Whenever a request from known malicious infrastructure is blocked, or a user session is terminated, Okta System Log will emit the following event, which can be viewed directly in the Admin Console or streamed to an external target (SIEMs) for detection and response.
+  - paragraph
+  - code: "{ \"eventType\": \"security.threat.ioc.detect\", \"outcome\": { \"result\": \"DENY\", \"reason\": \"Okta detected traffic associated with malicious infrastructure\" }, \"securityContext\": { \"indicators\": [ { \"type\": \"IP_ADDRESS\", \"value\": \"1.2.3.4\" } ] } }"
+  - paragraph
+  - paragraph: Okta recommends that all defenders using Okta Identity Engine to incorporate this platform detection into their response playbooks.
+  - paragraph
+  - paragraph: If an attacker already holds an active Okta session, Okta will proactively revoke the session and fire System Log events to record the change in session context (see below) and the end of the user session.
+  - paragraph
+  - code:
+    - text: "{ \"eventType\": \"user.risk.detect\", \"securityContext\": { \"indicators\": [ { \"type\": \"IP_ADDRESS\", \"value\": \"1.2.3.4\" } ] \"risk\": { \"level\": \"HIGH\", \"reasons\": [ \"Traffic from 1.2.3.4 associated with a phishing infrastructure\" ], \"detectionName\": \"Okta Threat Intelligence\", \"issuer\": \"OKTA\" } } \"target\": [ { \"id\": \"00uz4fcinwVTXzbfV0w6\", \"type\": \"User\", \"alternateId\": \""
+    - link "testuser3@example.com" [e16]:
+      - /url: mailto:testuser3@example.com
+    - text: "\", \"displayName\": \"Test User\", \"detailEntry\": null } ] }"
+  - paragraph
+  - paragraph:
+    - text: If an eligible customer has configured
+    - link "Universal Logout" [e17]:
+      - /url: https://help.okta.com/oie/en-us/content/topics/itp/universal-logout.htm
+    - text: for any given application, Okta will send a signal to service providers to revoke these sessions and fire additional "user.authentication.universal_logout" events.
+  - paragraph
+  - heading "When Does Okta Take Action on a Detected Threat?" [level=2]
+  - paragraph: Sign-in requests will be denied based on an assessed level of confidence applied to an indicator of compromise by Okta Threat Intelligence analysts.
+  - paragraph
+  - paragraph: On that basis, customer security teams should not expect to rely on these default protections alone to prevent account compromise. An attacker in possession of valid credentials that is denied access is likely to quickly pivot to new infrastructure or tradecraft.
+  - paragraph
+  - paragraph: "Okta therefore recommends that workforce customers:"
+  - list:
+    - listitem:
+      - text: Configure alerts (using
+      - link "log streaming" [e18]:
+        - /url: https://help.okta.com/oie/en-us/content/topics/reports/log-streaming/about-log-streams.htm
+      - text: or
+      - link "Okta Workflows" [e19]:
+        - /url: https://help.okta.com/wf/en-us/content/topics/workflows/workflows-main.htm
+      - text: ) whenever these events fire, as they are indicative of high-confidence targeting by malicious actors, and
+    - listitem:
+      - text: Configure
+      - link "Okta Identity Threat Protection (ITP)" [e20]:
+        - /url: https://help.okta.com/oie/en-us/content/topics/itp/detections-okta-threat-intelligence.htm
+      - text: to alert on new adversary behavior.
+  - paragraph
+  - paragraph
+  - heading "Frequently Asked Questions" [level=2]
+  - heading "What is IoC protection, and what does it do?" [level=3]
+  - paragraph: IoC protection automatically blocks requests originating from infrastructure that Okta Threat Intelligence has linked to active phishing and account takeover campaigns. If an attacker already holds a session, Okta also ends that session and notifies your organization via an email to super administrators in your org.
+  - paragraph
+  - heading "Who gets IoC protection and does anything need to be done to enable it?" [level=3]
+  - paragraph: This capability is on by default for orgs running on Okta Identity Engine. You don't need to do anything to turn it on. It is included with your existing Okta subscription at no additional charge, and there is nothing to purchase.
+  - paragraph
+  - heading "How do I make sure my own traffic isn't blocked?" [level=3]
+  - paragraph:
+    - text: "Requests from IP addresses you have configured as trusted proxies or IP exempt zones will never be blocked by this capability. Please check that your corporate egress IPs, VPNs, and proxies are listed in one of those two categories. Learn more:"
+    - link "Network zones" [e21]:
+      - /url: https://help.okta.com/oie/en-us/content/topics/security/network/network-zones.htm
+    - text: .
+  - paragraph
+  - heading "Should I expect these detections to prevent all phishing attacks?" [level=3]
+  - paragraph:
+    - text: No single control can protect against phishing. This capability reduces exposure to known attacker infrastructure and works as one layer of defense. Okta strongly recommends you also enforce
+    - link "phishing resistant authentication" [e22]:
+      - /url: https://help.okta.com/oie/en-us/content/topics/architecture/pr/pr-overview.htm
+    - text: in policy, and design for scenarios in which attackers change infrastructure more frequently (see below).
+  - paragraph
+  - heading "Is this feature a part of Identity Threat Protection, or separate from it?" [level=3]
+  - paragraph: These platform detections are not a substitute for Identity Threat Protection.
+  - paragraph
+  - paragraph: Okta will take action in a customer’s tenant based on a high-confidence set of indicators that Okta Threat Intelligence can associate with known threat actors. A larger set of remediations is available using Identity Threat Protection.
+  - paragraph
+  - paragraph: Identity Threat Protection (ITP) is designed to detect specific behaviors which outlive any knowledge of a specific set of attacker infrastructure. Behavior, in our experience, is far harder for an attacker to change than an IP address or a domain. ITP also draws on signals that may not be conclusive on their own, such as anomalous location or device, unusual session activity, device posture from an EDR integration, and third-party security events. Treated in isolation, none of these signals may justify action, but assessed together and continuously through a session they can reveal suspicious activity that no single indicator would be likely to surface.
+  - paragraph
+  - heading "Do I still need to enforce phishing resistant authentication?" [level=3]
+  - paragraph: Yes x1000. As discussed, you cannot rely completely on detections of known malicious infrastructure. It is imperative that every customer requires users to enroll in phishing resistant methods of authentication (such as Okta FastPass and passkeys) and requires use of a phishing resistant authenticator in policy.
+  - paragraph
+  - heading "What is the difference between Single Logout (SLO) and Universal Logout?" [level=3]
+  - paragraph: At minimum, Okta will use single logout (SLO) to log a user out of an Okta session if we detect that the session was established after interacting with known malicious infrastructure. Any applications accessed during the session remain available to an attacker until those sessions are revoked.
+  - paragraph
+  - paragraph:
+    - link "Universal Logout" [e23]:
+      - /url: https://help.okta.com/oie/en-us/content/topics/itp/universal-logout.htm
+    - text: ", a key feature of Okta Identity Threat Protection, can be configured to immediately sign a user out of both Okta and application sessions whenever Okta Threat Intelligence detections fire."
+  - paragraph
+  - paragraph:
+    - text: "If a user detection results in a Universal Logout event, Okta fires the following System Log event:"
+    - code: user.authentication.universal_logout
+  - paragraph
+  - heading "Can customers opt out of this protection?" [level=3]
+  - paragraph: Yes, customers can choose to opt out. Okta strongly recommends leaving it enabled.
+  - paragraph
+  - paragraph:
+    - text: If you do choose to accept the risk of disabling this feature, you can toggle it off by navigating to
+    - strong: Security > General
+    - text: in the Okta Admin Console.
+  - paragraph
+  - paragraph:
+    - text: "If an administrator with the relevant permissions disables these detections, Okta will emit the following System Log event:"
+    - code: security.ioc_protection.status.update
+  - paragraph
+  - paragraph: Administrators can turn the feature back on at any time.
+  - paragraph
+  - paragraph: When disabled, Okta stops blocking requests, stops ending sessions, and stops sending emails to administrators. Okta will nonetheless continue to record IoC detections in System Log, but will no longer take any action on them.
+  - paragraph
+  - heading "How do I report a false positive evaluation?" [level=3]
+  - paragraph: First, check the System Log for the security.threat.ioc.detect event and check whether the IP address in the blocked request belongs to your network. You can add the IP address as a Trusted Proxy or an IP Exempt Zone to prevent future blocking actions.
+  - paragraph
+  - paragraph: If you still believe a blocked request was an error, open a support case with Okta and include the System Log event for review by our team.
+  - paragraph
+  - heading "Will customers still receive emailed notifications from Okta Threat Intelligence?" [level=3]
+  - paragraph: This automated service will generate an email notification to accounts with Super Administrator permissions whenever Okta takes an action to block known malicious infrastructure based on an Okta Threat Intelligence detection.
+  - paragraph
+  - paragraph:
+    - text: "Administrators can opt in or out of emailed notifications about a detection in the Okta Admin Console at:"
+    - strong: Settings > Account > Admin email notifications.
+    - text: This only disables notifications to super administrator accounts; it will not disable IoC protection.
+  - paragraph
+  - paragraph: Separately, Okta Threat Intelligence will continue to notify the customers' primary security contacts when we observe suspicious account activity.
+  - paragraph
+  - heading "Where can I learn more about Okta Threat Intelligence?" [level=3]
+  - paragraph:
+    - text: The security contacts of Okta customers can sign in to read threat advisories at
+    - link "https://security.okta.com/?product=oktathreatintelligence" [e24]:
+      - /url: https://security.okta.com/?product=oktathreatintelligence
+    - text: .
+  - paragraph
+  - paragraph:
+    - text: Our public blog posts are published at
+    - link "https://www.okta.com/blog/threat-intelligence/" [e25]:
+      - /url: https://www.okta.com/blog/threat-intelligence/
+    - text: .
+  - paragraph
+  - paragraph
+  - paragraph:
+    - emphasis: Any mention in this article of solutions, features, functionalities, certifications, authorizations, or attestations that are not currently generally available or have not yet been obtained may not be delivered or obtained on time or at all. We assume no obligation to deliver on such items and you should not rely on them to make your purchase decisions.
+  - paragraph
+  - text: Was this content helpful?
+  - button [e26]
+  - button [e27]
+  - paragraph: Recommended content
+  - text: Documentation
+  - link "Opens in the browser tab" [e28]:
+    - /url: https://help.okta.com/oag/en-us/content/topics/access-gateway/deploy-workflow-oci.htm
+    - text: Oracle Cloud Infrastructure deployment tasks
+  - text: Documentation
+  - link "Opens in the browser tab" [e29]:
+    - /url: https://help.okta.com/oag/en-us/content/topics/access-gateway/deploy-oci-cli.htm
+    - text: Install Oracle Cloud Infrastructure Command Line Interface
+  - text: Documentation
+  - link "Opens in the browser tab" [e30]:
+    - /url: https://help.okta.com/oag/en-us/content/topics/access-gateway/deploy-oci-import.htm
+    - text: Import an OVA to OCI
+  - text: Documentation
+  - link "Opens in the browser tab" [e31]:
+    - /url: https://help.okta.com/oie/en-us/content/topics/itp/detections-okta-threat-intelligence.htm
+    - text: Okta Threat Intelligence
+  - text: Still looking for help?
+  - button "Visit the Okta Community" [e32]
+  - button "Start your learning journey" [e33]
+- contentinfo:
+  - button "Feedback" [e34]
+  - text: © 2026 Okta, Inc.
+  - link "Trust" [e35]:
+    - /url: https://trust.okta.com
+  - link "Privacy" [e36]:
+    - /url: https://www.okta.com/privacy-policy/
+  - link "Terms" [e37]:
+    - /url: /help/s/article/Okta-Community-Terms-and-Conditions?language=en_US
+  - link "Guidelines" [e38]:
+    - /url: /help/s/article/Okta-community-guidelines?language=en_US
+  - link "Security docs" [e39]:
+    - /url: /help/s/securitydocs
+  - link "Sitemap" [e40]:
+    - /url: /help/s/sitemap
+  - link "Okta.com" [e41]:
+    - /url: https://www.okta.com/
+  - link "Twitter link" [e42]:
+    - /url: https://twitter.com/okta
+  - link "LinkedIn link" [e43]:
+    - /url: https://www.linkedin.com/company/okta-inc-
+  - link "Youtube link" [e44]:
+    - /url: https://www.youtube.com/user/OktaInc
+  - button "Try Okta for free" [e45]
+- status
+- text: Okta Launches In-Line Detection of Known Phishing Infrastructure | Okta Support
+- button "Open chat" [e46]:
+  - text: Ask me
+  - status

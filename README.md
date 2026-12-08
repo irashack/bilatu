@@ -47,6 +47,26 @@ Bilatu doesn't scrape anything itself. It sits on top of open-source tools that 
   body that parses as JSON, or a browser's view of a text response (an IP echo, a status
   answer). `min_content_chars` (default 64) sets how
   little readable text counts as empty.
+- **Cookie banners and app shells aren't pages.** A consent manager's banner and preference panel
+  (OneTrust, Cookiebot, Didomi and the like) and its CSS are cut from what a fetch returns. When
+  they, or a stylesheet, or a client-side app's shell that never rendered (Salesforce Lightning's
+  "Loading" frame) are all a tool got back, that counts as a failure too. The lane's crw is asked
+  again pinned to a full browser (`render_renderer`, Camoufox), waiting `render_wait_ms` (5000)
+  after load; a lane whose crw has no browser sets `render = false`. When every step still gets
+  only the shell, Bilatu opens the page in camofox-browser itself and reads its accessibility
+  tree, and says so in the result's `note`.
+- **Scanned PDFs are read with OCR.** A PDF with no text layer isn't a refusal: every exit
+  downloaded it. Bilatu opens it in camofox-browser, takes the PDF Firefox's viewer loaded, and
+  reads up to `ocr_max_pages` (15) pages with tesseract (`ocr_lang`, English in the image) in at
+  most `ocr_timeout` seconds (60, beyond `fetch_deadline`), for PDFs up to `ocr_max_bytes`
+  (25 MB). Each page is rendered at `ocr_max_pixels` (2200) on its longer side, and every OCR
+  process runs under a memory limit. Each automatic browser fetch, this one and the fallback
+  above, gets a browser context of its own that is closed afterwards, so one caller's cookies
+  never reach another's. The result's `note` says "no text layer, OCR'd (9 of 9 pages)", and a page cap that
+  cut it short is marked at the end. When OCR can't run, the answer is `ok: false` with
+  `reason: "pdf_scanned"` and `blocked: false`, so a caller knows the document exists (Firecrawl's
+  scrape answers 422). `bilatu ocr-check` checks the image's OCR tools against a bundled scan, and
+  `/healthz` says `"ocr": "on"`, `"off"` or `"missing: ..."`.
 - **Reranking, on your CPU.** With `rerank = true`, a small cross-encoder
   ([ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2),
   Apache-2.0, 23 MB int8 ONNX, baked into the image) reads the top `rerank_candidates` (20) search
@@ -63,7 +83,8 @@ Bilatu doesn't scrape anything itself. It sits on top of open-source tools that 
   telemetry stays off: the reranker makes no network connections.
 - **A deadline.** One fetch takes at most `fetch_deadline` seconds (90), its wait for a turn at
   the site included. Then the ladder stops and the answer is the usual refusal, with `tried`
-  listing what ran and that it ran out of time, so an MCP or Tavily client never hangs.
+  listing what ran and that it ran out of time, so an MCP or Tavily client never hangs. A scanned
+  PDF's OCR has its own `ocr_timeout` on top, so such a fetch can take up to the two together.
 - **Manners.** One request at a time per site, with a minimum interval between requests. Pages and
   searches are cached (an empty search result isn't, and `fresh` skips the cache). Crawls obey robots.txt. A refusal comes back as a refusal and is never
   retried in a loop.
@@ -243,6 +264,15 @@ state_file = "/data/state.json"   # per-site lane memory
 tokens_file = "/run/secrets/bilatu-tokens"   # name:token lines
 min_content_chars = 64         # fewer readable characters than this: an empty page
 rerank = true                  # the local reranker (default off)
+render_renderer = "camoufox"   # crw's renderer for an app shell or cookie banner ("": neither the
+                               # retry nor the camofox-browser fallback)
+render_wait_ms = 5000          # how long that retry waits after load for client-side content
+ocr = true                     # scanned PDFs: read in camofox-browser, OCR'd with tesseract
+ocr_max_pages = 15
+ocr_timeout = 60               # seconds for the download and every page together
+ocr_max_bytes = 25000000
+ocr_max_pixels = 2200          # each page's longer side when rendered for OCR
+ocr_lang = "eng"               # tesseract languages installed in the image
 
 [[lanes]]
 name = "vpn-a"                 # tried first: tools inside a VPN sidecar's namespace
@@ -259,6 +289,7 @@ proxy = "socks5h://exit-b:1080"   # socks5h: names resolve at the far end. trawl
 proxy_password_file = "/run/secrets/proxy-b-password"
 location = "se"                # where connections leave
 session_per_site = true        # one server per site: se.s_<hash>
+render = false                 # its crw has HTTP tiers only: no rendered retry
 
 [[lanes]]
 name = "gluetun"               # any HTTP or SOCKS proxy works the same way
