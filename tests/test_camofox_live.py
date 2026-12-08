@@ -41,7 +41,9 @@ async def explain(resp: httpx.Response) -> None:
 
 def client() -> httpx.AsyncClient:
     async def check(resp: httpx.Response) -> None:
-        if resp.status_code >= 400:
+        # Only calls the reader cannot do without; the client tolerates failed waits and cleanups.
+        path = resp.request.url.path
+        if resp.status_code >= 400 and (path == "/tabs" or path.endswith(("/evaluate", "/snapshot"))):
             await resp.aread()
             await explain(resp)
     return httpx.AsyncClient(event_hooks={"response": [check]})
