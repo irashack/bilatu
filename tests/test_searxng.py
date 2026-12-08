@@ -5,6 +5,7 @@ import base64
 import httpx
 
 from bilatu import server
+from bilatu.engines import SearchDegraded
 from test_bilatu import cfg, make_client, transport
 
 SX = {"query": "hedgehog", "number_of_results": 2, "results": [
@@ -55,10 +56,10 @@ def test_every_backend_down_raises():
     state = state_with({}, degoog=None, searxng="http://searx")
     try:
         asyncio.run(state.search("x", 3))
-    except httpx.HTTPError:
-        pass
+    except SearchDegraded as exc:
+        assert exc.outcomes == [("searxng", "failed (HTTPStatusError)")]
     else:
-        raise AssertionError("expected the backend's failure")
+        raise AssertionError("expected search degraded")
 
 
 def test_serves_searxng_json(tmp_path, monkeypatch):

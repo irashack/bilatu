@@ -18,7 +18,7 @@ def cfg(**kw):
     base = dict(lanes=(Lane("pia", "http://pia-crw", "http://pia-trawl"),
                        Lane("nord", "http://nord-crw", "http://nord-trawl")),
                 degoog="http://degoog", camofox="http://camofox", per_domain_interval=0,
-                allow_private_targets=True, ladder="lane-first")
+                allow_private_targets=True, ladder="lane-first", lane_search=())
     base.update(kw)
     return Config(**base)
 
@@ -162,7 +162,9 @@ def test_empty_search_is_not_cached_and_fresh_skips_the_cache(tmp_path, monkeypa
         seen.append(1)
         return httpx.Response(200, json={"results": answers[len(seen) - 1]})
     with make_client(tmp_path, monkeypatch, {("degoog", "/api/search"): degoog}, tokens=False) as client:
-        assert client.get("/v1/search", params={"q": "hedgehog"}).json()["results"] == []
+        r = client.get("/v1/search", params={"q": "hedgehog"})          # empty is degraded, not success
+        assert r.status_code == 503 and r.json()["degraded"] and "degoog: empty" in r.json()["error"]
+        assert r.headers["retry-after"] == "60" and "results" not in r.json()
         r = client.get("/v1/search", params={"q": "hedgehog"})          # the empty answer was not kept
         assert r.json()["results"][0]["title"] == "Hedgehog" and len(seen) == 2
         client.get("/v1/search", params={"q": "hedgehog"})

@@ -28,6 +28,7 @@ from starlette.responses import JSONResponse, Response
 from .backends import Crw, judge
 from .excerpt import excerpt
 from .htmlmd import html_markdown
+from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.firecrawl")
@@ -366,10 +367,22 @@ class Firecrawl:
                     return
             item.update(doc)
 
+        found: dict[str, list[dict]] = {}
+        degraded: list[SearchDegraded] = []
+        for kind in ("web", "news"):
+            if kind in sources:
+                try:
+                    found[kind] = await rows_for(kind)
+                except SearchDegraded as exc:
+                    found[kind] = []
+                    degraded.append(exc)
+                    warnings.append(f"{kind} {exc}")
+        if degraded and len(degraded) == len([k for k in ("web", "news") if k in sources]):
+            raise degraded[0]         # nothing was found anywhere: an error, not an empty success
         web = [{"url": r["url"], "title": r["title"], "description": r["snippet"], "position": i + 1}
-               for i, r in enumerate(await rows_for("web"))] if "web" in sources else []
+               for i, r in enumerate(found.get("web", []))]
         news = [{"url": r["url"], "title": r["title"], "snippet": r["snippet"], "position": i + 1}
-                for i, r in enumerate(await rows_for("news"))] if "news" in sources else []
+                for i, r in enumerate(found.get("news", []))]
         if formats:
             await asyncio.gather(*(enrich(item) for item in web + news))
 
@@ -559,6 +572,8 @@ def register(mcp, state) -> Firecrawl:
             return _error(exc.status, str(exc))
         except TargetRefused as exc:
             return _error(400, str(exc))
+        except SearchDegraded as exc:
+            return _error(503, str(exc))
         except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
             # The exception's text can name internal backends: it stays in the log.
             log.info("firecrawl request failed: %s", type(exc).__name__)
