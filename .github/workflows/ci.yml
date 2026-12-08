@@ -63,6 +63,8 @@ jobs:
           mkdir "$work/files"
           cp src/bilatu/data/ocr-check.pdf tests/fixtures/live/page.html "$work/files/"
           chmod -R a+rX "$work"
+          # The fixtures are served on this job's private network, which camofox-browser refuses
+          # unless told (only here: the deployed one keeps refusing private targets).
           docker build -q --platform linux/amd64 -f deploy/camofox/Containerfile -t bilatu-camofox:live deploy/camofox >/dev/null
           docker network create bilatu-live >/dev/null
           py=docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
@@ -70,7 +72,7 @@ jobs:
             python -m http.server 8000 >/dev/null
           docker run -d --name camofox --network bilatu-live --env-file "$work/camofox.env" \
             -e CAMOFOX_HOST=0.0.0.0 -e CAMOFOX_PORT=9377 -e CAMOFOX_AUTH_MODE=required -e CAMOFOX_HEADLESS=true \
-            bilatu-camofox:live >/dev/null
+            -e CAMOFOX_ALLOW_PRIVATE_NETWORK=true bilatu-camofox:live >/dev/null
           ready=
           for _ in $(seq 60); do
             if docker run --rm --network bilatu-live "$py" python -c "import urllib.request as u; u.urlopen('http://camofox:9377/health', timeout=5)" 2>/dev/null; then ready=1; break; fi
