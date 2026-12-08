@@ -41,3 +41,44 @@ jobs:
           # onnxruntime's Microsoft telemetry is off in the image.
           test "$(docker run --rm --entrypoint printenv "bilatu-ci:$SHA" ORT_DISABLE_TELEMETRY)" = 1
           docker rmi -f "bilatu-ci:$SHA" >/dev/null
+
+  # The scanned-PDF download against the real camofox-browser (Camoufox) image Bilatu deploys,
+  # not a stand-in: Camoufox's isolated world and its Xrays are what broke OCR live (#5972).
+  camofox-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scanned PDF through Camoufox
+        run: |
+          set -eu
+          work=$(mktemp -d)
+          cleanup() { docker rm -f camofox pdfhost >/dev/null 2>&1 || true; docker network rm bilatu-live >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          # A throwaway key, handed over in files, never argv.
+          head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$work/key"
+          printf 'CAMOFOX_API_KEY=%s\n' "$(cat "$work/key")" > "$work/camofox.env"
+          mkdir "$work/files"
+          cp src/bilatu/data/ocr-check.pdf tests/fixtures/live/page.html "$work/files/"
+          chmod -R a+rX "$work"
+          docker build -q --platform linux/amd64 -f deploy/camofox/Containerfile -t bilatu-camofox:live deploy/camofox >/dev/null
+          docker network create bilatu-live >/dev/null
+          py=docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+          docker run -d --name pdfhost --network bilatu-live -v "$work/files:/srv:ro" -w /srv "$py" \
+            python -m http.server 8000 >/dev/null
+          docker run -d --name camofox --network bilatu-live --env-file "$work/camofox.env" \
+            -e CAMOFOX_HOST=0.0.0.0 -e CAMOFOX_PORT=9377 -e CAMOFOX_AUTH_MODE=required -e CAMOFOX_HEADLESS=true \
+            bilatu-camofox:live >/dev/null
+          ready=
+          for _ in $(seq 60); do
+            if docker run --rm --network bilatu-live "$py" python -c "import urllib.request as u; u.urlopen('http://camofox:9377/health', timeout=5)" 2>/dev/null; then ready=1; break; fi
+            sleep 3
+          done
+          test -n "$ready" || { docker logs camofox 2>&1 | tail -40; echo "camofox-browser did not start" >&2; exit 1; }
+          docker run --rm --network bilatu-live -v "$PWD:/src:ro" -v "$work/key:/run/camofox-key:ro" -w /tmp \
+            -e BILATU_LIVE_CAMOFOX=http://camofox:9377 -e BILATU_LIVE_KEY_FILE=/run/camofox-key \
+            -e BILATU_LIVE_FILES=http://pdfhost:8000 "$py" \
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng >/dev/null && cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q -rA -s tests/test_camofox_live.py' \
+            || { docker logs camofox 2>&1 | tail -60; exit 1; }

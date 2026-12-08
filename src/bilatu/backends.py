@@ -352,6 +352,7 @@ class Camofox:
         self.user = user or self.USER
         # camofox-browser's API key (CAMOFOX_API_KEY), sent on every call.
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        self.pdf_source = ""
 
     async def _post(self, path: str, body: dict, timeout: float = 60) -> dict:
         r = await self.client.post(f"{self.base}{path}", json={"userId": self.user, **body},
@@ -472,49 +473,83 @@ class Camofox:
         data = base64.b64decode("".join(chunks), validate=True)
         if len(data) > max_bytes:
             raise RuntimeError(f"the PDF is over {max_bytes} bytes")
+        # How the bytes were read ("pdfjs" or "fetch", and "blob" or "page-blob"), for the live test.
+        self.pdf_source = f"{size.get('source') or '?'}/{size.get('how') or '?'}"
         return data, str(size.get("url") or "")
 
 
 # Base64 characters per evaluate call: well under camofox-browser's 1 MiB result cap.
 PDF_CHUNK = 700_000
-# Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, or {error}.
+# Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, where it came from and
+# the URL, or {error}. Camoufox runs this in an isolated world that sees the page through Xrays,
+# and reading a page-made typed array's elements over an Xray throws ("Accessing TypedArray data
+# over Xrays is slow, and forbidden"). So no element of a Uint8Array is read here: the bytes go
+# into a Blob (its constructor copies them natively) and FileReader encodes it; only strings and
+# numbers cross. If pdf.js's copy cannot be read that way, the URL is fetched again in the page.
 PDF_LOAD = r"""(async () => {
   const max = MAX_BYTES;
-  let bytes = null;
+  const encode = blob => new Promise((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result));
+    r.onerror = () => fail(r.error || new Error('FileReader failed'));
+    r.readAsDataURL(blob);
+  });
+  // A Blob of the parts: built here first; if this world may not hand page-made typed arrays to
+  // Blob, built by the page's own Array and Blob (wrappedJSObject), where they are not foreign.
+  let how = '';
+  const toBlob = parts => {
+    try { const b = new Blob(parts, {type: 'application/octet-stream'}); how = 'blob'; return b; }
+    catch (e) {
+      const W = window.wrappedJSObject;
+      if (!W) throw e;
+      const arr = new W.Array();
+      for (const p of parts) arr.push(p.wrappedJSObject || p);
+      how = 'page-blob';
+      return new W.Blob(arr);
+    }
+  };
+  const done = (b64, source) => {
+    // Always written afresh: a value the page left there is never read.
+    window.__bilatuPdf = b64;
+    return {length: b64.length, source: source, how: how, url: location.href};
+  };
+  let why = '';
   try {
     const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
     for (let i = 0; app && !app.pdfDocument && i < 40; i++) await new Promise(r => setTimeout(r, 250));
     if (app && app.pdfDocument) {
       const info = await app.pdfDocument.getDownloadInfo();
-      if (!info || !(info.length > 0)) throw new Error('unknown size');
-      if (info.length > max) return {error: 'the PDF is ' + info.length + ' bytes, over ' + max};
-      bytes = await app.pdfDocument.getData();
+      const size = Number(info && info.length);
+      if (!(size > 0)) throw new Error('unknown size');
+      if (size > max) return {error: 'the PDF is ' + size + ' bytes, over ' + max};
+      const blob = toBlob([await app.pdfDocument.getData()]);
+      if (blob.size > max) return {error: 'the PDF is ' + blob.size + ' bytes, over ' + max};
+      if (blob.size > 0) {
+        const url = await encode(blob);
+        return done(url.slice(url.indexOf(',') + 1), 'pdfjs');
+      }
+      why = 'pdf.js gave no bytes';
+    } else {
+      why = 'no pdf.js document';
     }
-  } catch (e) { bytes = null; }
-  if (!bytes) {
-    // location.href is where redirects already led: another redirect is refused, not followed.
-    const r = await fetch(location.href, {credentials: 'include', redirect: 'error'});
-    if (!r.ok) return {error: 'the PDF answered ' + r.status};
-    if (Number(r.headers.get('content-length') || 0) > max) return {error: 'the PDF is over ' + max + ' bytes'};
-    const reader = r.body.getReader(), parts = [];
-    let n = 0;
-    for (;;) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      n += value.length;
-      if (n > max) { reader.cancel(); return {error: 'the PDF is over ' + max + ' bytes'}; }
-      parts.push(value);
-    }
-    bytes = new Uint8Array(n);
-    let at = 0;
-    for (const p of parts) { bytes.set(p, at); at += p.length; }
+  } catch (e) { why = String(e && e.message || e).slice(0, 120); }
+  // location.href is where redirects already led: another redirect is refused, not followed.
+  let r;
+  try { r = await fetch(location.href, {credentials: 'include', redirect: 'error'}); }
+  catch (e) { return {error: 'pdf.js: ' + why + '; fetch: ' + String(e && e.message || e).slice(0, 120)}; }
+  if (!r.ok) return {error: 'the PDF answered ' + r.status + ' (pdf.js: ' + why + ')'};
+  if (Number(r.headers.get('content-length') || 0) > max) return {error: 'the PDF is over ' + max + ' bytes'};
+  const reader = r.body.getReader(), parts = [];
+  let n = 0;
+  for (;;) {
+    const {done: end, value} = await reader.read();
+    if (end) break;
+    n += value.byteLength;
+    if (n > max) { reader.cancel(); return {error: 'the PDF is over ' + max + ' bytes'}; }
+    parts.push(value);
   }
-  if (bytes.length > max) return {error: 'the PDF is ' + bytes.length + ' bytes, over ' + max};
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  // Always written afresh: a value the page left there is never read.
-  window.__bilatuPdf = btoa(s);
-  return {length: window.__bilatuPdf.length, url: location.href};
+  const url = await encode(toBlob(parts));
+  return done(url.slice(url.indexOf(',') + 1), 'fetch');
 })()"""
 
 # Accessibility-snapshot roles that are controls, not text.
