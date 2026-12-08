@@ -34,8 +34,22 @@ def key() -> str:
     return Path(KEY_FILE).read_text().strip()
 
 
+async def explain(resp: httpx.Response) -> None:
+    raise AssertionError(f"camofox-browser answered {resp.status_code} to {resp.request.method} "
+                         f"{resp.request.url.path}: {resp.text[:500]}")
+
+
+def client() -> httpx.AsyncClient:
+    async def check(resp: httpx.Response) -> None:
+        if resp.status_code >= 400:
+            await resp.aread()
+            await explain(resp)
+    return httpx.AsyncClient(event_hooks={"response": [check]})
+
+
 async def read(url: str) -> tuple[bytes, str, str]:
-    async with httpx.AsyncClient() as client:
+    async with client() as client_:
+        client = client_
         cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
         try:
             tab = await cam.open(url, "ocr")
@@ -70,7 +84,7 @@ async def test_fetch_fallback_reads_through_camoufox():
 
 
 async def test_fetcher_downloads_the_scan_for_ocr():
-    async with httpx.AsyncClient() as client:
-        f = Fetcher(cfg(camofox=BASE, camofox_key_file=KEY_FILE, allow_private_targets=True), client)
+    async with client() as c:
+        f = Fetcher(cfg(camofox=BASE, camofox_key_file=KEY_FILE, allow_private_targets=True), c)
         data = await f._pdf_bytes(f"{FILES}/ocr-check.pdf")
     assert data == SCAN
