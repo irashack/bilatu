@@ -49,13 +49,13 @@ def live_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(event_hooks={"response": [check]})
 
 
-async def read(url: str) -> tuple[bytes, str, str]:
+async def read(url: str, max_bytes: int = 25_000_000) -> tuple[bytes, str, str]:
     async with live_client() as client:
         cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
         try:
             tab = await cam.open(url, "ocr")
             try:
-                data, source = await cam.pdf_bytes(tab, 25_000_000, timeout_ms=60000)
+                data, source = await cam.pdf_bytes(tab, max_bytes, timeout_ms=60000)
             finally:
                 await cam._close_quietly(tab)
         finally:
@@ -66,7 +66,7 @@ async def read(url: str) -> tuple[bytes, str, str]:
 async def test_pdfjs_copy_of_a_scanned_pdf_reads_through_camoufox():
     data, source, how = await read(f"{FILES}/ocr-check.pdf")
     print(f"read {len(data)} bytes via {how} from {source}")
-    assert how.startswith("pdfjs/"), how          # pdf.js's own copy, not a second download
+    assert how == "pdfjs", how                     # pdf.js's own copy, not a second download
     assert data == SCAN
     assert source == f"{FILES}/ocr-check.pdf"
     text, done, total = await ocr.ocr_pdf(data, max_pages=15, timeout=60)
@@ -80,7 +80,7 @@ async def test_fetch_fallback_reads_through_camoufox():
     # stream's chunks are page-made typed arrays too. (The fetcher refuses a non-PDF afterwards.)
     data, source, how = await read(f"{FILES}/page.html")
     print(f"read {len(data)} bytes via {how} from {source}")
-    assert how.startswith("fetch/"), how
+    assert how == "fetch", how
     assert data == PAGE
 
 
@@ -89,3 +89,31 @@ async def test_fetcher_downloads_the_scan_for_ocr():
         f = Fetcher(cfg(camofox=BASE, camofox_key_file=KEY_FILE, allow_private_targets=True), c)
         data = await f._pdf_bytes(f"{FILES}/ocr-check.pdf")
     assert data == SCAN
+
+
+async def test_this_job_reproduces_the_xray_failure():
+    # The way v0.11.1 read pdf.js's copy, element by element, must still fail here: otherwise this
+    # job no longer runs where the live failure happened, and the tests above prove nothing.
+    async with live_client() as client:
+        cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
+        try:
+            tab = await cam.open(f"{FILES}/ocr-check.pdf", "ocr")
+            await cam.pdf_bytes(tab, 25_000_000, timeout_ms=60000)    # pdf.js has the document
+            old = ("(async () => { const app = window.PDFViewerApplication || window.wrappedJSObject.PDFViewerApplication;"
+                   " const b = await app.pdfDocument.getData();"
+                   " return String.fromCharCode.apply(null, b.subarray(0, 4)); })()")
+            with pytest.raises(RuntimeError, match="Xrays"):
+                await cam.evaluate(tab, old, 30000)
+        finally:
+            await cam.drop_session()
+
+
+async def test_byte_cap_and_chunks_in_camoufox(monkeypatch):
+    from bilatu import backends
+    monkeypatch.setattr(backends, "PDF_CHUNK", 1000)      # several evaluate reads, each checked
+    data, _, how = await read(f"{FILES}/ocr-check.pdf", max_bytes=len(SCAN))
+    assert data == SCAN and how == "pdfjs"
+    with pytest.raises(RuntimeError, match="over"):
+        await read(f"{FILES}/ocr-check.pdf", max_bytes=len(SCAN) - 1)
+    with pytest.raises(RuntimeError, match="over"):
+        await read(f"{FILES}/page.html", max_bytes=len(PAGE) - 1)

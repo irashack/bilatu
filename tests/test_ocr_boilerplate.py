@@ -406,7 +406,7 @@ async def test_pdf_bytes_from_a_private_address_are_refused(fake_ocr):
     def evaluate(req):
         expr = json.loads(req.content)["expression"]
         if expr.startswith("(async"):
-            return httpx.Response(200, json={"ok": True, "result": {"length": 8, "url": "http://127.0.0.1/a.pdf"}})
+            return httpx.Response(200, json={"ok": True, "result": {"length": 12, "url": "http://127.0.0.1/a.pdf"}})
         return httpx.Response(200, json={"ok": True, "result": base64.b64encode(b"%PDF-1.4").decode()})
     routes = camofox_routes(snapshot="", url="", evaluate=evaluate)
     async with httpx.AsyncClient(transport=transport(routes, [])) as c:
@@ -425,3 +425,28 @@ async def test_pages_are_rendered_at_a_bounded_size(fake_ocr, tmp_path):
     (fake_ocr / "pdftoppm").write_text(f'#!/bin/sh\necho "$@" >> {log}\nfor a; do last=$a; done; echo png > "$last.png"\n')
     await ocr.ocr_pdf(SCAN, max_pixels=1800)
     assert "-scale-to 1800" in log.read_text() and "-r " not in log.read_text()
+
+
+async def test_a_pdf_that_shrinks_while_read_is_refused(fake_ocr, monkeypatch):
+    # A page that empties window.__bilatuPdf mid-read: later slices are short, which would decode to
+    # a cut-off PDF. Every slice must be exactly as long as the reported length says.
+    from bilatu import backends
+    monkeypatch.setattr(backends, "PDF_CHUNK", 1000)
+    full = pdf_evaluate()
+    def shrinking(req):
+        expr = json.loads(req.content)["expression"]
+        if expr.startswith("window.__bilatuPdf.slice(1000"):
+            return httpx.Response(200, json={"ok": True, "result": ""})
+        return full(req)
+    routes = {("pia-crw", "/v1/scrape"): crw_scanned, **camofox_routes(snapshot="", url=DOJ, evaluate=shrinking)}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch(DOJ)
+    assert not page.ok and page.reason == "pdf_scanned" and "changed while it was read" in page.error
+
+
+async def test_a_pdf_length_that_is_not_a_number_is_refused(fake_ocr):
+    lie = lambda req: httpx.Response(200, json={"ok": True, "result": {"length": True, "url": DOJ}})
+    routes = {("pia-crw", "/v1/scrape"): crw_scanned, **camofox_routes(snapshot="", url=DOJ, evaluate=lie)}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch(DOJ)
+    assert not page.ok and "impossible PDF size" in page.error

@@ -455,26 +455,26 @@ class Camofox:
             raise RuntimeError(str((size or {}).get("error") if isinstance(size, dict) else "no PDF in the tab"))
         cap = (max_bytes + 2) // 3 * 4
         length = size.get("length")
-        if not isinstance(length, int) or not 0 < length <= cap:
+        if type(length) is not int or not 0 < length <= cap:
             raise RuntimeError("the tab reported an impossible PDF size")
-        chunks, got = [], 0
-        for offset in range(0, length, PDF_CHUNK):
-            part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})", timeout_ms)
-            if not isinstance(part, str) or len(part) > PDF_CHUNK:
-                raise RuntimeError("the PDF went away while it was read")
-            got += len(part)
-            if got > cap:
-                raise RuntimeError("the PDF grew while it was read")
-            chunks.append(part)
+        chunks = []
         try:
-            await self.evaluate(tab, "delete window.__bilatuPdf, true", 5000)
-        except (httpx.HTTPError, RuntimeError):
-            pass
+            for offset in range(0, length, PDF_CHUNK):
+                part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})",
+                                           timeout_ms)
+                if not isinstance(part, str) or len(part) != min(PDF_CHUNK, length - offset):
+                    raise RuntimeError("the PDF changed while it was read")
+                chunks.append(part)
+        finally:
+            try:
+                await asyncio.shield(self.evaluate(tab, "delete window.__bilatuPdf, true", 5000))
+            except (httpx.HTTPError, RuntimeError):
+                pass
         data = base64.b64decode("".join(chunks), validate=True)
         if len(data) > max_bytes:
             raise RuntimeError(f"the PDF is over {max_bytes} bytes")
-        # How the bytes were read ("pdfjs" or "fetch", and "blob" or "page-blob"), for the live test.
-        self.pdf_source = f"{size.get('source') or '?'}/{size.get('how') or '?'}"
+        # Where the bytes came from ("pdfjs" or "fetch"), for the live test.
+        self.pdf_source = str(size.get("source") or "")
         return data, str(size.get("url") or "")
 
 
@@ -483,36 +483,31 @@ PDF_CHUNK = 700_000
 # Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, where it came from and
 # the URL, or {error}. Camoufox runs this in an isolated world that sees the page through Xrays,
 # and reading a page-made typed array's elements over an Xray throws ("Accessing TypedArray data
-# over Xrays is slow, and forbidden"). So no element of a Uint8Array is read here: the bytes go
-# into a Blob (its constructor copies them natively) and FileReader encodes it; only strings and
-# numbers cross. If pdf.js's copy cannot be read that way, the URL is fetched again in the page.
+# over Xrays is slow, and forbidden", homelab-ops #5972). So no element of a Uint8Array is read
+# here: the bytes go into this world's Blob (its constructor copies them natively), FileReader
+# encodes it, and only strings and numbers cross. Sizes come from native getters (byteLength,
+# Blob size), which a page cannot override through an Xray; Python checks them all again.
+# If pdf.js's copy cannot be read, the URL is fetched again in the page, streamed under the cap.
 PDF_LOAD = r"""(async () => {
   const max = MAX_BYTES;
-  const encode = blob => new Promise((ok, fail) => {
-    const r = new FileReader();
-    r.onload = () => ok(String(r.result));
-    r.onerror = () => fail(r.error || new Error('FileReader failed'));
-    r.readAsDataURL(blob);
-  });
-  // A Blob of the parts: built here first; if this world may not hand page-made typed arrays to
-  // Blob, built by the page's own Array and Blob (wrappedJSObject), where they are not foreign.
-  let how = '';
-  const toBlob = parts => {
-    try { const b = new Blob(parts, {type: 'application/octet-stream'}); how = 'blob'; return b; }
-    catch (e) {
-      const W = window.wrappedJSObject;
-      if (!W) throw e;
-      const arr = new W.Array();
-      for (const p of parts) arr.push(p.wrappedJSObject || p);
-      how = 'page-blob';
-      return new W.Blob(arr);
-    }
+  const encode = async (blob, want) => {
+    if (blob.size !== want) throw new Error('the PDF is ' + blob.size + ' bytes, not ' + want);
+    const url = await new Promise((ok, fail) => {
+      const r = new FileReader();
+      r.onload = () => ok(String(r.result));
+      r.onerror = () => fail(r.error || new Error('FileReader failed'));
+      r.readAsDataURL(blob);
+    });
+    const comma = url.indexOf(',');
+    if (comma < 0) throw new Error('FileReader gave no data');
+    return url.slice(comma + 1);
   };
   const done = (b64, source) => {
     // Always written afresh: a value the page left there is never read.
     window.__bilatuPdf = b64;
-    return {length: b64.length, source: source, how: how, url: location.href};
+    return {length: b64.length, source: source, url: location.href};
   };
+  const msg = e => String(e && e.message || e).slice(0, 120);
   let why = '';
   try {
     const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
@@ -522,34 +517,38 @@ PDF_LOAD = r"""(async () => {
       const size = Number(info && info.length);
       if (!(size > 0)) throw new Error('unknown size');
       if (size > max) return {error: 'the PDF is ' + size + ' bytes, over ' + max};
-      const blob = toBlob([await app.pdfDocument.getData()]);
-      if (blob.size > max) return {error: 'the PDF is ' + blob.size + ' bytes, over ' + max};
-      if (blob.size > 0) {
-        const url = await encode(blob);
-        return done(url.slice(url.indexOf(',') + 1), 'pdfjs');
-      }
-      why = 'pdf.js gave no bytes';
-    } else {
-      why = 'no pdf.js document';
+      const data = await app.pdfDocument.getData();
+      if (!ArrayBuffer.isView(data)) throw new Error('pdf.js gave no bytes');
+      const n = data.byteLength;
+      if (n > max) return {error: 'the PDF is ' + n + ' bytes, over ' + max};
+      if (!(n > 0)) throw new Error('pdf.js gave no bytes');
+      return done(await encode(new Blob([data]), n), 'pdfjs');
     }
-  } catch (e) { why = String(e && e.message || e).slice(0, 120); }
-  // location.href is where redirects already led: another redirect is refused, not followed.
-  let r;
-  try { r = await fetch(location.href, {credentials: 'include', redirect: 'error'}); }
-  catch (e) { return {error: 'pdf.js: ' + why + '; fetch: ' + String(e && e.message || e).slice(0, 120)}; }
-  if (!r.ok) return {error: 'the PDF answered ' + r.status + ' (pdf.js: ' + why + ')'};
-  if (Number(r.headers.get('content-length') || 0) > max) return {error: 'the PDF is over ' + max + ' bytes'};
-  const reader = r.body.getReader(), parts = [];
-  let n = 0;
-  for (;;) {
-    const {done: end, value} = await reader.read();
-    if (end) break;
-    n += value.byteLength;
-    if (n > max) { reader.cancel(); return {error: 'the PDF is over ' + max + ' bytes'}; }
-    parts.push(value);
-  }
-  const url = await encode(toBlob(parts));
-  return done(url.slice(url.indexOf(',') + 1), 'fetch');
+    why = 'no pdf.js document';
+  } catch (e) { why = msg(e); }
+  try {
+    // location.href is where redirects already led: another redirect is refused, not followed.
+    const r = await fetch(location.href, {credentials: 'include', redirect: 'error'});
+    if (!r.ok || !r.body) {
+      if (r.body) r.body.cancel().catch(() => {});
+      return {error: 'the PDF answered ' + r.status + ' (pdf.js: ' + why + ')'};
+    }
+    if (Number(r.headers.get('content-length') || 0) > max) {
+      r.body.cancel().catch(() => {});
+      return {error: 'the PDF is over ' + max + ' bytes'};
+    }
+    const reader = r.body.getReader(), parts = [];
+    let n = 0;
+    for (;;) {
+      const {done: end, value} = await reader.read();
+      if (end) break;
+      n += value.byteLength;
+      if (n > max) { reader.cancel().catch(() => {}); return {error: 'the PDF is over ' + max + ' bytes'}; }
+      parts.push(value);
+    }
+    if (n === 0) return {error: 'the PDF was empty (pdf.js: ' + why + ')'};
+    return done(await encode(new Blob(parts), n), 'fetch');
+  } catch (e) { return {error: 'pdf.js: ' + why + '; fetch: ' + msg(e)}; }
 })()"""
 
 # Accessibility-snapshot roles that are controls, not text.

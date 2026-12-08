@@ -55,14 +55,20 @@ jobs:
         run: |
           set -eu
           work=$(mktemp -d)
-          cleanup() { docker rm -f camofox pdfhost >/dev/null 2>&1 || true; docker network rm bilatu-live >/dev/null 2>&1 || true; }
+          cleanup() {
+            docker rm -f camofox pdfhost >/dev/null 2>&1 || true
+            docker network rm bilatu-live >/dev/null 2>&1 || true
+            docker rmi -f bilatu-camofox:live >/dev/null 2>&1 || true
+            rm -rf "$work"
+          }
           trap cleanup EXIT
-          # A throwaway key, handed over in files, never argv.
-          head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$work/key"
-          printf 'CAMOFOX_API_KEY=%s\n' "$(cat "$work/key")" > "$work/camofox.env"
+          # A throwaway key, handed over in files only this user reads, never argv.
+          (umask 077
+           head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$work/key"
+           printf 'CAMOFOX_API_KEY=%s\n' "$(cat "$work/key")" > "$work/camofox.env")
           mkdir "$work/files"
           cp src/bilatu/data/ocr-check.pdf tests/fixtures/live/page.html "$work/files/"
-          chmod -R a+rX "$work"
+          chmod -R a+rX "$work/files"
           # The fixtures are served on this job's private network, which camofox-browser refuses
           # unless told (only here: the deployed one keeps refusing private targets).
           docker build -q --platform linux/amd64 -f deploy/camofox/Containerfile -t bilatu-camofox:live deploy/camofox >/dev/null
@@ -70,7 +76,7 @@ jobs:
           py=docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
           docker run -d --name pdfhost --network bilatu-live -v "$work/files:/srv:ro" -w /srv "$py" \
             python -m http.server 8000 >/dev/null
-          docker run -d --name camofox --network bilatu-live --env-file "$work/camofox.env" \
+          docker run -d --name camofox --network bilatu-live --shm-size=1g --env-file "$work/camofox.env" \
             -e CAMOFOX_HOST=0.0.0.0 -e CAMOFOX_PORT=9377 -e CAMOFOX_AUTH_MODE=required -e CAMOFOX_HEADLESS=true \
             -e CAMOFOX_ALLOW_PRIVATE_NETWORK=true bilatu-camofox:live >/dev/null
           ready=
@@ -79,8 +85,10 @@ jobs:
             sleep 3
           done
           test -n "$ready" || { docker logs camofox 2>&1 | tail -40; echo "camofox-browser did not start" >&2; exit 1; }
+          docker run --rm --network bilatu-live "$py" python -c "import urllib.request as u; u.urlopen('http://pdfhost:8000/page.html', timeout=10)" \
+            || { docker logs pdfhost 2>&1 | tail -20; echo "the fixture server did not start" >&2; exit 1; }
           docker run --rm --network bilatu-live -v "$PWD:/src:ro" -v "$work/key:/run/camofox-key:ro" -w /tmp \
             -e BILATU_LIVE_CAMOFOX=http://camofox:9377 -e BILATU_LIVE_KEY_FILE=/run/camofox-key \
             -e BILATU_LIVE_FILES=http://pdfhost:8000 "$py" \
             sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng >/dev/null && cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q -rA -s tests/test_camofox_live.py' \
-            || { docker logs camofox 2>&1 | tail -60; exit 1; }
+            || { docker logs camofox 2>&1 | tail -60; docker logs pdfhost 2>&1 | tail -20; exit 1; }
