@@ -28,6 +28,9 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
   content elsewhere: another outlet, the site's RSS feed or API, an archive copy, or `search` for
   a quote from it. If the page really matters, tell the person, who can open it in their own
   browser.
+- **A scanned PDF** comes back read with OCR, with a `note` saying so: check names and figures
+  against another source when they matter. `reason: "pdf_scanned"` (not blocked) means the
+  document exists but OCR couldn't read it; `browse_open` shows its pages.
 - **Respect the site.** Don't fetch many pages of one site in a burst; Bilatu paces requests per
   site, and a slower answer is better than a ban. Don't use the browser to log in, get past a
   paywall or submit forms on someone's behalf unless the person asked for exactly that.

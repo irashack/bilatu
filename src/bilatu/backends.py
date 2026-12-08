@@ -52,6 +52,11 @@ class Page:
     error: str = ""
     tried: list[str] = field(default_factory=list)
     title: str = ""
+    # Why a failure is not a refusal ("pdf_scanned": a PDF with no text layer; "needs_render": an
+    # app shell, banner or CSS that a full browser may render), or "" for a refusal.
+    reason: str = ""
+    # What was done to get the text, for the caller ("no text layer, OCR'd (9 of 9 pages)").
+    note: str = ""
 
     @property
     def ok(self) -> bool:
@@ -128,6 +133,9 @@ def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
         return f"empty page ({status or 'no status'}, {chars} characters)"
     if chars < 600 and NEEDS_JS.search(body[:4000] + html[:20000]):
         return f"empty page ({status or 'no status'}: it needs JavaScript)"
+    if not raw_mode:
+        from .boilerplate import verdict
+        return verdict(body, status or "no status")
     return ""
 
 
@@ -199,8 +207,15 @@ class Crw:
     def __init__(self, base: str, client: httpx.AsyncClient):
         self.base, self.client = base.rstrip("/"), client
 
-    async def scrape(self, url: str, raw: bool = False) -> Page:
-        body = {"url": url, "formats": ["rawHtml"] if raw else ["markdown"]}
+    async def scrape(self, url: str, raw: bool = False, renderer: str | None = None,
+                     wait_for: int | None = None) -> Page:
+        """`renderer` pins crw to one renderer (camoufox), `wait_for` waits that many ms after
+        the page loads for client-side content."""
+        body: dict = {"url": url, "formats": ["rawHtml"] if raw else ["markdown"]}
+        if renderer:
+            body["renderer"] = renderer
+        if wait_for:
+            body["waitFor"] = wait_for
         r = await self.client.post(f"{self.base}/v1/scrape", json=body, timeout=130)
         try:
             d = r.json()
@@ -215,6 +230,10 @@ class Crw:
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
                     via=f"crw/{meta.get('renderedWith') or meta.get('renderer') or '?'}", error=error[:300],
                     landed=str(meta.get("url") or meta.get("finalUrl") or ""))
+        if "pdf_scanned" in error:
+            # The PDF downloaded, but it is page images with no text: not a refusal.
+            page.reason = "pdf_scanned"
+            return page
         page.blocked = looks_blocked(status, page.markdown or page.raw, error)
         if page.blocked:
             page.error = page.error or f"blocked ({status})"
@@ -361,6 +380,122 @@ class Camofox:
     async def close(self, tab: str) -> None:
         await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.USER},
                                   headers=self.headers, timeout=30)
+
+    async def evaluate(self, tab: str, expression: str, timeout_ms: int = 30000):
+        d = await self._post(f"/tabs/{tab}/evaluate", {"expression": expression, "timeout": timeout_ms},
+                             timeout=timeout_ms / 1000 + 15)
+        if d.get("truncated"):
+            raise RuntimeError("camofox-browser cut the result")
+        if d.get("ok") is False:
+            raise RuntimeError(str(d.get("error") or "evaluate failed")[:200])
+        return d.get("result")
+
+    async def pdf_bytes(self, tab: str, max_bytes: int, timeout_ms: int = 30000) -> bytes:
+        """The PDF the tab shows in Firefox's viewer, read in pieces under camofox-browser's 1 MiB
+        evaluate cap: pdf.js's own copy of the document, or the URL fetched again in the page."""
+        import base64
+        size = await self.evaluate(tab, PDF_LOAD.replace("MAX_BYTES", str(int(max_bytes))), timeout_ms)
+        if not isinstance(size, dict) or size.get("error"):
+            raise RuntimeError(str((size or {}).get("error") if isinstance(size, dict) else "no PDF in the tab"))
+        length, chunks = int(size["length"]), []
+        for offset in range(0, length, PDF_CHUNK):
+            part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})", timeout_ms)
+            if not isinstance(part, str):
+                raise RuntimeError("the PDF went away while it was read")
+            chunks.append(part)
+        try:
+            await self.evaluate(tab, "delete window.__bilatuPdf, true", 5000)
+        except (httpx.HTTPError, RuntimeError):
+            pass
+        return base64.b64decode("".join(chunks))
+
+
+# Base64 characters per evaluate call: well under camofox-browser's 1 MiB result cap.
+PDF_CHUNK = 700_000
+# Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, or {error}.
+PDF_LOAD = r"""(async () => {
+  if (typeof window.__bilatuPdf !== 'string') {
+    let bytes = null, size = 0;
+    try {
+      const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
+      for (let i = 0; app && !app.pdfDocument && i < 40; i++) await new Promise(r => setTimeout(r, 250));
+      if (app && app.pdfDocument) bytes = await app.pdfDocument.getData();
+    } catch (e) { bytes = null; }
+    if (!bytes) {
+      const r = await fetch(location.href, {credentials: 'include'});
+      if (!r.ok) return {error: 'the PDF answered ' + r.status};
+      size = Number(r.headers.get('content-length') || 0);
+      if (size > MAX_BYTES) return {error: 'the PDF is ' + size + ' bytes, over MAX_BYTES'};
+      bytes = new Uint8Array(await r.arrayBuffer());
+    }
+    if (bytes.length > MAX_BYTES) return {error: 'the PDF is ' + bytes.length + ' bytes, over MAX_BYTES'};
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    window.__bilatuPdf = btoa(s);
+  }
+  return {length: window.__bilatuPdf.length};
+})()"""
+
+# Accessibility-snapshot roles that are controls, not text.
+_SNAP_SKIP = {"button", "combobox", "option", "textbox", "searchbox", "spinbutton", "checkbox", "radio",
+              "switch", "slider", "img", "separator", "tab", "menuitem", "alert", "status", "progressbar"}
+_SNAP_LINE = re.compile(r'^(\s*)- (/?[\w-]+)(?: "((?:[^"\\]|\\.)*)")?((?: \[[^\]]*\])*)(?::\s?(.*))?$')
+
+
+def snapshot_markdown(snapshot: str) -> str:
+    """Readable markdown from camofox-browser's accessibility snapshot: headings, paragraphs, list
+    items and links' text; controls, refs and URLs dropped. Only the `main` landmark when the page
+    has one with text."""
+    lines = snapshot.splitlines()
+    for i, line in enumerate(lines):
+        m = _SNAP_LINE.match(line)
+        if m and m.group(2) == "main":
+            indent = len(m.group(1))
+            body = [line]
+            for rest in lines[i + 1:]:
+                n = _SNAP_LINE.match(rest)
+                if n and len(n.group(1)) <= indent:
+                    break
+                body.append(rest)
+            if len(body) > 3:
+                lines = body
+            break
+    out: list[str] = []
+    skip_below: int | None = None
+    for line in lines:
+        m = _SNAP_LINE.match(line)
+        if not m:
+            continue
+        indent, role, name, attrs, value = len(m.group(1)), m.group(2), m.group(3), m.group(4) or "", m.group(5)
+        if skip_below is not None and indent > skip_below:
+            continue
+        skip_below = None
+        if role in _SNAP_SKIP or role.startswith("/"):
+            skip_below = indent
+            continue
+        text = (value or "").strip()
+        if text.startswith('"') and text.endswith('"') and len(text) > 1:
+            text = text[1:-1].replace('\\"', '"')
+        name = (name or "").replace('\\"', '"')
+        if role == "heading":
+            level = re.search(r"level=(\d)", attrs)
+            words = name or text
+            if words:
+                out.append("\n" + "#" * int(level.group(1) if level else 2) + " " + words + "\n")
+        elif role in ("paragraph", "text", "strong", "emphasis", "time", "code", "cell", "blockquote"):
+            words = text or name
+            if words:
+                out.append(words + ("\n" if role == "paragraph" else ""))
+        elif role == "listitem":
+            out.append("\n- " + (text or name))
+        elif role == "link":
+            if name:
+                out.append(name)
+        elif text or name:
+            out.append(text or name)
+    md = " ".join(out)
+    md = re.sub(r"[ \t]*\n[ \t]*", "\n", md)
+    return re.sub(r"\n{3,}", "\n\n", md).strip() + "\n"
 
 
 def _scrub(text: str) -> str:

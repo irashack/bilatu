@@ -36,6 +36,10 @@ LABEL org.opencontainers.image.title="bilatu" \
       org.opencontainers.image.description="Search, fetch and browse for agents and apps" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${BILATU_BUILD}"
+# OCR for scanned PDFs: poppler renders pages, tesseract (English) reads them (`bilatu ocr-check`).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /install /usr/local
 COPY --from=model /opt/bilatu/models /opt/bilatu/models
 COPY LICENSE README.md /app/

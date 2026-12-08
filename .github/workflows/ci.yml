@@ -26,7 +26,7 @@ jobs:
           set -eu
           docker run --rm -v "$PWD:/src:ro" -w /tmp \
             docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 \
-            sh -ec 'cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q'
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng >/dev/null && cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q'
       - name: Image builds
         env:
           SHA: ${{ github.sha }}
@@ -36,6 +36,8 @@ jobs:
           docker run --rm "bilatu-ci:$SHA" --version
           # The baked-in reranker model loads and ranks the right passage first.
           docker run --rm "bilatu-ci:$SHA" rerank-check
+          # The image's tesseract reads a scanned PDF with no text layer.
+          docker run --rm "bilatu-ci:$SHA" ocr-check
           # onnxruntime's Microsoft telemetry is off in the image.
           test "$(docker run --rm --entrypoint printenv "bilatu-ci:$SHA" ORT_DISABLE_TELEMETRY)" = 1
           docker rmi -f "bilatu-ci:$SHA" >/dev/null

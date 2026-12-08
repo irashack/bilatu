@@ -20,7 +20,12 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("stdio", help="MCP over stdio, for a local client")
     rc = sub.add_parser("rerank-check", help="load the reranker model and rank two passages")
     rc.add_argument("model", nargs="?", default=None)
+    oc = sub.add_parser("ocr-check", help="OCR the bundled two-page scanned PDF and check its words")
+    oc.add_argument("pdf", nargs="?", default=None)
     args = p.parse_args(argv)
+    if args.cmd == "ocr-check":
+        from .ocr import check
+        return check(args.pdf)
     if args.cmd == "rerank-check":
         from .rerank import DEFAULT_MODEL, check
         return check(args.model or DEFAULT_MODEL)

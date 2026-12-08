@@ -35,6 +35,9 @@ class Lane:
     session_per_site: bool = False
     # Older form: a file holding the whole proxy URL, password included.
     trawl_proxy_file: str | None = None
+    # Whether this lane's crw has a full browser (Config.render_renderer) to retry a page that came
+    # back as an unrendered app shell, a cookie banner or CSS. Off for a crw with HTTP tiers only.
+    render: bool = True
 
     def __post_init__(self):
         if not self.crw and not self.trawl:
@@ -116,6 +119,20 @@ class Config:
     rerank_timeout: float = 3.0
     # How many search results the reranker sees; the best `limit` of them are returned.
     rerank_candidates: int = 20
+    # A page that comes back as an app shell, a cookie banner or CSS is retried once on the lane's
+    # crw pinned to this renderer, waiting render_wait_ms after load for client-side content; when
+    # every step fails that way and camofox is set, Bilatu reads the page in camofox-browser
+    # itself. Empty: neither.
+    render_renderer: str = "camoufox"
+    render_wait_ms: int = 5000
+    # Scanned PDFs (no text layer): opened in camofox-browser and read with tesseract, at most
+    # ocr_max_pages pages in ocr_timeout seconds (beyond fetch_deadline), PDFs up to ocr_max_bytes.
+    ocr: bool = True
+    ocr_max_pages: int = 15
+    ocr_timeout: float = 60.0
+    ocr_max_bytes: int = 25_000_000
+    ocr_dpi: int = 200
+    ocr_lang: str = "eng"
     extra: dict = field(default_factory=dict)
 
     def camofox_key(self) -> str | None:

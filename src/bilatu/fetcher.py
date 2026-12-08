@@ -7,18 +7,23 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
 import httpx
 
-from .backends import Crw, Page, Trawl, _scrub, html_text, judge, readable_chars
+from . import boilerplate, ocr
+from .backends import Camofox, Crw, Page, Trawl, _scrub, html_text, judge, readable_chars, snapshot_markdown
 from .htmlmd import html_markdown
 from .tidy import tidy
 from .config import Config, Lane
-from .guard import Pacer, TTLCache, check_landing, check_target, site_of
+from .guard import Pacer, TargetRefused, TTLCache, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.fetch")
+
+# Failures a full browser may fix: a JavaScript shell, an app shell, a cookie banner or CSS alone.
+RENDER_CLASS = re.compile(r"needs JavaScript|app shell|boilerplate page")
 
 
 class Fetcher:
@@ -77,11 +82,18 @@ class Fetcher:
         except asyncio.TimeoutError:
             return out_of_time(f"waiting for another request to {site}")
         async with turn:
-            for lane, tool in self.steps(site):
+            steps = self.steps(site)
+            rendered: set[str] = set()
+            needs_render = False
+            i = 0
+            while i < len(steps):
+                lane, tool = steps[i]
+                i += 1
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return out_of_time(f"{lane.name}/{tool}")
-                cap = self.cfg.crw_timeout if tool == "crw" else self.cfg.trawl_timeout
+                cap = {"crw": self.cfg.crw_timeout, "trawl": self.cfg.trawl_timeout,
+                       "render": self.cfg.crw_timeout + self.cfg.render_wait_ms / 1000}[tool]
                 try:
                     page = await asyncio.wait_for(self._one(lane, tool, url, raw, site), min(left, cap))
                 except asyncio.TimeoutError:
@@ -94,17 +106,125 @@ class Fetcher:
                 tried.append(f"{lane.name}/{tool}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
                 last = page
                 if page.ok:
-                    page.tried = tried
-                    page.via = f"{lane.name}/{page.via}"
-                    self._remember(site, lane.name)
-                    self.cache.put(key, page, self.cfg.fetch_cache_ttl)
-                    return page
+                    return self._success(page, lane, key, site, tried)
+                if page.reason == "pdf_scanned":
+                    # Every tool would download the same page images: OCR them instead.
+                    break
+                if page.reason == "needs_render":
+                    needs_render = True
+                    if (tool == "crw" and lane.render and self.cfg.render_renderer and not raw
+                            and lane.name not in rendered):
+                        rendered.add(lane.name)
+                        steps.insert(i, (lane, "render"))
+            if (last is not None and last.reason != "pdf_scanned" and needs_render and not raw
+                    and self.cfg.camofox and self.cfg.render_renderer):
+                left = deadline - time.monotonic()
+                if left < 5:
+                    tried.append("camofox/browser: out of time")
+                else:
+                    try:
+                        page = await asyncio.wait_for(self._browser(url), left)
+                    except asyncio.TimeoutError:
+                        page = Page(url, error=f"no answer in {left:.0f} s")
+                    except TargetRefused:
+                        raise
+                    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                        page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"))
+                    tried.append(f"camofox/browser: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
+                    if page.ok:
+                        page.tried = tried
+                        page.note = "rendered in the browser"
+                        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+                        return page
+                    last = page if not last else last
         if last is None:
             return Page(url, error="no lane has a tool configured", tried=tried)
+        if last.reason == "pdf_scanned":
+            return await self._scanned_pdf(url, key, tried, raw)
         last.tried = tried
         if not last.error:
             last.error = "no lane returned the page"
         return last
+
+    def _success(self, page: Page, lane: Lane, key, site: str, tried: list[str]) -> Page:
+        page.tried = tried
+        page.via = f"{lane.name}/{page.via}"
+        self._remember(site, lane.name)
+        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        return page
+
+    def camofox(self) -> Camofox:
+        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key())
+
+    async def _browser(self, url: str) -> Page:
+        """The page as camofox-browser renders it, from its accessibility snapshot."""
+        cam = self.camofox()
+        tab = await cam.open(url, "bilatu-fetch")
+        try:
+            snap, landed = await cam.snapshot(tab)
+            await check_landing(landed, self.cfg.allow_private_targets)
+        finally:
+            try:
+                await cam.close(tab)
+            except httpx.HTTPError:
+                pass
+        page = Page(url, status=200, markdown=snapshot_markdown(snap), via="camofox/browser", landed=landed)
+        title = re.search(r'(?m)^\s*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
+        page.title = title.group(1) if title else ""
+        return self._judged(page, False)
+
+    async def _scanned_pdf(self, url: str, key, tried: list[str], raw: bool) -> Page:
+        """A PDF every tool downloaded but that is page images: OCR it, or say why not. Never
+        `blocked`: nothing refused us."""
+        def failed(why: str) -> Page:
+            tried.append(f"ocr: {why}"[:160])
+            return Page(url, status=200, error=f"scanned PDF with no text layer; {why}", reason="pdf_scanned",
+                        tried=tried)
+        if raw:
+            return failed("raw mode returns no OCR text")
+        if not self.cfg.ocr:
+            return failed("OCR is off")
+        if not self.cfg.camofox:
+            return failed("OCR needs camofox-browser to download it")
+        if missing := ocr.available():
+            return failed(f"OCR tools missing ({missing})")
+        try:
+            async with asyncio.timeout(self.cfg.ocr_timeout):
+                started = time.monotonic()
+                data = await self._pdf_bytes(url)
+                left = self.cfg.ocr_timeout - (time.monotonic() - started)
+                text, done, total = await ocr.ocr_pdf(data, self.cfg.ocr_max_pages, left, self.cfg.ocr_dpi,
+                                                      self.cfg.ocr_lang)
+        except TimeoutError:
+            return failed(f"OCR ran out of time ({self.cfg.ocr_timeout:g} s)")
+        except TargetRefused:
+            raise
+        except ocr.OcrError as exc:
+            return failed(str(exc))
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            return failed(_scrub(f"could not download it in the browser: {exc}"[:200]))
+        note = f"no text layer, OCR'd ({done} of {total} pages)"
+        tried.append(f"ocr: {note}")
+        page = Page(url, status=200, markdown=text, content_type="application/pdf", via="camofox/ocr",
+                    tried=tried, note=note)
+        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        return page
+
+    async def _pdf_bytes(self, url: str) -> bytes:
+        cam = self.camofox()
+        tab = await cam.open(url, "bilatu-ocr")
+        try:
+            _, landed = await cam.snapshot(tab)
+            await check_landing(landed, self.cfg.allow_private_targets)
+            data = await cam.pdf_bytes(tab, self.cfg.ocr_max_bytes)
+        finally:
+            try:
+                await cam.close(tab)
+            except httpx.HTTPError:
+                pass
+        if not ocr.is_pdf(data):
+            raise ValueError("the browser's copy is not a PDF")
+        return data
 
     def crw_lane(self, site: str) -> Lane:
         """The lane whose crw crawls and maps `site`: the first with a crw, remembered lane first."""
@@ -125,6 +245,9 @@ class Fetcher:
         try:
             if tool == "crw":
                 page = await Crw(lane.crw, self.client).scrape(url, raw=raw)
+            elif tool == "render":
+                page = await Crw(lane.crw, self.client).scrape(url, raw=raw, renderer=self.cfg.render_renderer,
+                                                               wait_for=self.cfg.render_wait_ms)
             else:
                 page = await Trawl(lane.trawl, self.client).scrape(url, proxy=lane.trawl_proxy(site))
             if not raw and page.raw and not page.markdown:
@@ -148,6 +271,10 @@ class Fetcher:
                     raw_mode=raw, min_chars=self.cfg.min_content_chars, content_type=page.content_type)
         if why:
             page.blocked, page.error = True, why
+            if RENDER_CLASS.search(why):
+                page.reason = "needs_render"
+        elif not raw and page.markdown:
+            page.markdown = boilerplate.strip(page.markdown)
         return page
 
 

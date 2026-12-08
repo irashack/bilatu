@@ -20,3 +20,4 @@ proxy = "http://172.31.250.11:1080"   # B_ADDRESS in .env; Molebridge serves HTT
 proxy_password_file = "/run/secrets/proxy-b-password"
 location = "any"                 # or a country (se), a city (se-got)...
 session_per_site = true
+render = false                   # crw-b has HTTP tiers only: no rendered retry

@@ -173,13 +173,17 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                           "to return only the sections that answer it, in page order, with gaps marked. "
                           "Without a query, max_chars keeps the start and end of the page. "
                           "Read one web page as markdown. `fresh` skips the cache. When every exit is "
-                          "refused the result says blocked: use another source instead of retrying.")
+                          "refused the result says blocked: use another source instead of retrying. "
+                          "A scanned PDF is read with OCR (`note` says so); when that fails, `reason` "
+                          "is pdf_scanned, not blocked.")
     async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "") -> dict:
         try:
             page = await state.fetcher.fetch(url, fresh=fresh)
         except TargetRefused as exc:
             return {"url": url, "ok": False, "error": str(exc)}
         out = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
+        if page.note:
+            out["note"] = page.note
         if page.ok:
             if query or max_chars is not None:
                 out.update(excerpt_fields(page, query, max_chars))
@@ -187,6 +191,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                 out["markdown"] = _clip(page.markdown or page.raw, min(30000, cfg.max_chars))
         else:
             out.update(blocked=page.blocked, error=page.error, tried=page.tried)
+            if page.reason:
+                out["reason"] = page.reason
         return out
 
     @mcp.tool(description="Crawl a site from `url`: up to `limit` pages, `depth` links deep, as markdown. Obeys robots.txt.")
@@ -290,6 +296,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         except TargetRefused as exc:
             return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
         body = {"url": page.url, "ok": page.ok, "status": page.status, "via": page.via}
+        if page.note:
+            body["note"] = page.note
         if page.ok:
             if "query" in params or limit is not None:
                 body.update(excerpt_fields(page, params.get("query", ""), limit))
@@ -297,6 +305,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                 body["markdown"] = page.markdown or page.raw
             return JSONResponse(body)
         body.update(blocked=page.blocked, error=page.error, tried=page.tried)
+        if page.reason:
+            body["reason"] = page.reason
         return JSONResponse(body, status_code=502)
 
     @mcp.custom_route("/v1/raw", methods=["GET"])
@@ -309,7 +319,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
         if not page.ok:
             return JSONResponse({"url": page.url, "blocked": page.blocked, "error": page.error,
-                                 "tried": page.tried}, status_code=502)
+                                 "tried": page.tried, **({"reason": page.reason} if page.reason else {})},
+                                status_code=502)
         from .backends import sniff_type
         body = page.raw or page.markdown
         return Response(body, media_type=sniff_type(body, page.content_type),
