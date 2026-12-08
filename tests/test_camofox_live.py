@@ -39,7 +39,7 @@ async def explain(resp: httpx.Response) -> None:
                          f"{resp.request.url.path}: {resp.text[:500]}")
 
 
-def client() -> httpx.AsyncClient:
+def live_client() -> httpx.AsyncClient:
     async def check(resp: httpx.Response) -> None:
         # Only calls the reader cannot do without; the client tolerates failed waits and cleanups.
         path = resp.request.url.path
@@ -50,8 +50,7 @@ def client() -> httpx.AsyncClient:
 
 
 async def read(url: str) -> tuple[bytes, str, str]:
-    async with client() as client_:
-        client = client_
+    async with live_client() as client:
         cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
         try:
             tab = await cam.open(url, "ocr")
@@ -86,7 +85,7 @@ async def test_fetch_fallback_reads_through_camoufox():
 
 
 async def test_fetcher_downloads_the_scan_for_ocr():
-    async with client() as c:
+    async with live_client() as c:
         f = Fetcher(cfg(camofox=BASE, camofox_key_file=KEY_FILE, allow_private_targets=True), c)
         data = await f._pdf_bytes(f"{FILES}/ocr-check.pdf")
     assert data == SCAN
