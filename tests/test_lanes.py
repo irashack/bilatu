@@ -1,11 +1,13 @@
 """Proxy lanes, a session per site, and the crw-first ladder with per-step caps."""
 import asyncio
 import json
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import httpx
 import pytest
 
+from bilatu.backends import Trawl
 from bilatu.config import Config, Lane, load
 from bilatu.fetcher import Fetcher
 from test_bilatu import crw_blocked, crw_ok, transport, trawl_ok
@@ -162,3 +164,29 @@ def test_stack_configs_load(name):
     from pathlib import Path
     cfg = load(Path(__file__).parent.parent / "deploy" / name)
     assert cfg.lanes
+
+
+TRAWL_SATURATED = (Path(__file__).parent / "fixtures" / "trawl-pool-saturated.json").read_text()
+
+
+def trawl_saturated(req):
+    """trawl's answer when every browser is busy (429, FlareSolverr's envelope): "status" is "error"."""
+    return httpx.Response(429, content=TRAWL_SATURATED, headers={"content-type": "application/json"})
+
+
+async def test_trawl_error_status_is_a_failed_step(tmp_path):
+    """homelab-ops #6002: {"status": "error"} raised ValueError, so the fetch skipped its other lanes."""
+    calls = []
+    routes = {(h, "/v1/scrape"): crw_blocked for h in ("pia-crw", "nord-crw")}
+    routes.update({("pia-trawl", "/scrape"): trawl_saturated, ("nord-trawl", "/scrape"): trawl_ok})
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(three_lanes(tmp_path), c).fetch("https://en.wikipedia.org/wiki/Trawling")
+    assert page.ok and page.via.startswith("nord/trawl")
+    assert page.tried[2] == "pia/trawl: Browser pool saturated, retry shortly"
+
+
+async def test_trawl_error_status_parses():
+    async with httpx.AsyncClient(transport=transport({("t", "/scrape"): trawl_saturated}, [])) as c:
+        page = await Trawl("http://t", c).scrape("https://en.wikipedia.org/wiki/Trawling")
+    assert page.blocked and not page.ok and page.status == 429
+    assert page.error == "Browser pool saturated, retry shortly"

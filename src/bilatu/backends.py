@@ -301,6 +301,14 @@ class Crw:
         return [x if isinstance(x, str) else x.get("url", "") for x in links][:limit]
 
 
+def _int(value) -> int:
+    """A status field as a number; 0 for "error", None or anything else that is not one."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class Trawl:
     def __init__(self, base: str, client: httpx.AsyncClient):
         self.base, self.client = base.rstrip("/"), client
@@ -314,9 +322,15 @@ class Trawl:
             d = r.json()
         except ValueError:
             return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
+        if not isinstance(d, dict):
+            return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
         html = d.get("html") or d.get("content") or ""
-        status = int(d.get("status") or d.get("statusCode") or r.status_code or 0)
+        # A pool-saturated trawl (429) answers with FlareSolverr's envelope, {"status": "error", ...}:
+        # a failed step like any other, so the next tool or lane gets its turn.
+        status = _int(d.get("statusCode")) or _int(d.get("status")) or r.status_code or 0
         error = "" if html else _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}"))
+        if d.get("status") == "error" and not error:
+            error = _scrub(str(d.get("message") or f"trawl answered {r.status_code}"))
         match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", html, re.I | re.S)
         title = " ".join(html_lib.unescape(match[1]).split()) if match else ""
         page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
