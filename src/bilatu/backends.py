@@ -225,7 +225,7 @@ class Crw:
             return Page(url, status=r.status_code, error=f"crw answered {r.status_code}")
         data = d.get("data") or {}
         meta = data.get("metadata") or {}
-        status = int(meta.get("statusCode") or meta.get("status_code") or r.status_code or 0)
+        status = _int(meta.get("statusCode")) or _int(meta.get("status_code")) or r.status_code or 0
         error = "" if d.get("success", r.is_success) else _scrub(str(d.get("error") or f"crw answered {r.status_code}"))
         page = Page(url, status=status, title=str(meta.get("title") or ""), markdown=data.get("markdown") or "",
                     raw=data.get("rawHtml") or data.get("html") or "",
@@ -328,9 +328,8 @@ class Trawl:
         # A pool-saturated trawl (429) answers with FlareSolverr's envelope, {"status": "error", ...}:
         # a failed step like any other, so the next tool or lane gets its turn.
         status = _int(d.get("statusCode")) or _int(d.get("status")) or r.status_code or 0
-        error = "" if html else _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}"))
-        if d.get("status") == "error" and not error:
-            error = _scrub(str(d.get("message") or f"trawl answered {r.status_code}"))
+        failed = not html or d.get("status") == "error"
+        error = _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}")) if failed else ""
         match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", html, re.I | re.S)
         title = " ".join(html_lib.unescape(match[1]).split()) if match else ""
         page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],

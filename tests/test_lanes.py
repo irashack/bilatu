@@ -190,3 +190,23 @@ async def test_trawl_error_status_parses():
         page = await Trawl("http://t", c).scrape("https://en.wikipedia.org/wiki/Trawling")
     assert page.blocked and not page.ok and page.status == 429
     assert page.error == "Browser pool saturated, retry shortly"
+
+
+async def test_trawl_error_status_with_html_keeps_the_error():
+    def fn(req):
+        return httpx.Response(200, json={"status": "error", "error": "Last failure: http-403",
+                                         "html": "<html><title>Just a moment...</title></html>"})
+    async with httpx.AsyncClient(transport=transport({("t", "/scrape"): fn}, [])) as c:
+        page = await Trawl("http://t", c).scrape("https://example.org/")
+    assert page.blocked and page.error == "Last failure: http-403"
+
+
+async def test_an_unreadable_answer_fails_the_step_not_the_fetch(tmp_path):
+    routes = {(h, "/v1/scrape"): crw_blocked for h in ("pia-crw", "nord-crw")}
+    routes.update({("pia-trawl", "/scrape"): lambda r: httpx.Response(200, json=["not", "an", "object"]),
+                   ("nord-trawl", "/scrape"): lambda r: httpx.Response(200, json={"html": 42}),
+                   ("mv-trawl", "/scrape"): trawl_ok})
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(three_lanes(tmp_path), c).fetch("https://example.org/")
+    assert page.ok and page.via.startswith("mullvad/trawl")
+    assert page.tried[3] == "nord/trawl: nord/trawl sent an answer bilatu could not read: TypeError"

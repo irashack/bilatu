@@ -268,6 +268,11 @@ class Fetcher:
                         page.markdown = plain
         except (httpx.HTTPError, OSError) as exc:
             return Page(url, error=_scrub(f"{lane.name}/{tool} unreachable: {type(exc).__name__}"))
+        except TargetRefused:
+            raise
+        except (ValueError, TypeError, AttributeError) as exc:
+            # An answer of an unexpected shape fails this step; the next tool or lane still runs (#6002).
+            return Page(url, error=f"{lane.name}/{tool} sent an answer bilatu could not read: {type(exc).__name__}")
         if not raw and not page.blocked and not page.error:
             page.markdown = tidy(page.markdown)
         return self._judged(page, raw)
