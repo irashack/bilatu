@@ -1,0 +1,15 @@
+{
+  "status": "error",
+  "message": "Browser pool saturated, retry shortly",
+  "startTimestamp": 1700000000000,
+  "endTimestamp": 1700000015000,
+  "version": "2.0.0",
+  "solution": {
+    "url": "https://en.wikipedia.org/wiki/Trawling",
+    "status": 0,
+    "headers": {},
+    "response": "",
+    "cookies": [],
+    "userAgent": ""
+  }
+}
