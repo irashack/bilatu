@@ -131,7 +131,9 @@ class Config:
     ocr_max_pages: int = 15
     ocr_timeout: float = 60.0
     ocr_max_bytes: int = 25_000_000
-    ocr_dpi: int = 200
+    # pdftoppm renders each page's longer side to this many pixels (about 200 dpi on Letter), so a
+    # huge page cannot allocate a huge raster; the OCR tools also run under a memory limit.
+    ocr_max_pixels: int = 2200
     ocr_lang: str = "eng"
     extra: dict = field(default_factory=dict)
 

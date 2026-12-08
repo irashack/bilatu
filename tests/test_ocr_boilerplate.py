@@ -151,7 +151,7 @@ def pdf_evaluate(data=SCAN, chunk=None):
         expr = json.loads(req.content)["expression"]
         if expr.startswith("(async"):
             assert "PDFViewerApplication" in expr and "25000000" in expr
-            return httpx.Response(200, json={"ok": True, "result": {"length": len(b64)}})
+            return httpx.Response(200, json={"ok": True, "result": {"length": len(b64), "url": DOJ}})
         if expr.startswith("window.__bilatuPdf.slice("):
             a, b = (int(x) for x in expr[len("window.__bilatuPdf.slice("):-1].split(", "))
             return httpx.Response(200, json={"ok": True, "result": b64[a:b]})
@@ -272,3 +272,156 @@ async def test_real_ocr_reads_the_bundled_scan():
     words = " ".join(text.lower().split())
     assert (done, total) == (2, 2)
     assert "memorandum for all agents" in words and "five dozen liquor jugs" in words
+
+
+# --- from the GPT and Gemini review --------------------------------------------------------------
+
+import asyncio
+import time
+
+from bilatu.backends import Camofox
+from bilatu.guard import TargetRefused
+
+
+def test_short_javascript_shell_goes_to_a_browser():
+    assert "needs JavaScript" in judge(200, "You need to enable JavaScript to run this app.")
+
+
+def test_short_complete_answer_survives_a_long_consent_panel():
+    answer = "# Reset your password\n\n" + "Open Settings, choose Security, then select Reset password. " * 9
+    md = answer + "\n\n" + OKTA_SHELL[OKTA_SHELL.index("We use cookies"):]
+    assert judge(200, md) == ""
+    assert boilerplate.strip(md).startswith("# Reset your password")
+
+
+def test_a_cookie_policy_page_is_not_a_banner():
+    policy = ("# Cookie Policy\n\nWe use cookies to run this site. This cookie policy explains each one.\n\n"
+              + "\n".join(f"## Cookie {i}\n\nThis cookie stores your consent preference for {i} days. "
+                           "Advertising partners never read it; opt-out is in your browser." for i in range(30))
+              + "\n\nCookie list last reviewed in 2026. Cookies details are on request.\n")
+    assert judge(200, policy) == "" and boilerplate.strip(policy) == policy
+
+
+def test_css_tutorial_keeps_its_fenced_examples():
+    css = "\n".join(f".card-{i}{{display:grid;gap:{i}px;padding:{i}px}}" for i in range(80))
+    md = "# Grid cards\n\nEighty card variants, one rule each:\n\n```css\n" + css + "\n```\n"
+    assert boilerplate.strip(md) == md and judge(200, md) == ""
+
+
+async def test_json_is_never_stripped():
+    body = json.dumps({"items": [{"a": i, "b": {"c": "x: y"}} for i in range(50)]})
+    routes = {("pia-crw", "/v1/scrape"): lambda req: httpx.Response(200, json={
+        "success": True, "data": {"markdown": body, "contentType": "application/json",
+                                  "metadata": {"statusCode": 200, "renderedWith": "http"}}})}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch("https://api.example.org/items")
+    assert page.ok and page.markdown == body
+
+
+@pytest.mark.parametrize("text", [
+    ("a" * 50 + "{" + "w" * 3000 + " ") * 20,                     # braces with no declaration
+    "```\n" + "\n" * 60 + "code\n",                              # blank lines in a fence
+    "\n".join(["cookie settings here", "article text " * 5, "accept all", "reject all"] * 2000),
+])
+def test_boilerplate_scans_stay_fast(text):
+    started = time.monotonic()
+    judge(200, text)
+    boilerplate.strip(text)
+    assert time.monotonic() - started < 5
+
+
+async def test_automatic_browser_fetches_get_their_own_context():
+    users, deleted = [], []
+
+    def tabs(req):
+        users.append(json.loads(req.content)["userId"])
+        return httpx.Response(200, json={"tabId": "t1"})
+
+    def sessions(req):
+        deleted.append(req.url.path)
+        return httpx.Response(200, json={"ok": True})
+    shell = lambda req: httpx.Response(200, json=crw_answer(OKTA_SHELL))
+    routes = {("pia-crw", "/v1/scrape"): shell, ("nord-crw", "/v1/scrape"): shell,
+              **camofox_routes(), ("camofox", "/tabs"): tabs}
+
+    def handle(request):
+        if request.url.path.startswith("/sessions/"):
+            return sessions(request)
+        fn = routes.get((request.url.host, request.url.path))
+        return fn(request) if fn else httpx.Response(404, json={})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+        f = Fetcher(cfg(), c)
+        await f.fetch(OKTA)
+        await f.fetch(OKTA + "&x=1")
+    assert len(users) == 2 and users[0] != users[1] and all(u.startswith("bilatu-auto-") for u in users)
+    assert deleted == [f"/sessions/{u}" for u in users]
+
+
+async def test_a_cancelled_open_closes_its_tab():
+    closed = []
+
+    async def handle(request):
+        if request.method == "DELETE":
+            closed.append(request.url.path)
+            return httpx.Response(200, json={})
+        if request.url.path == "/tabs":
+            return httpx.Response(200, json={"tabId": "t9"})
+        await asyncio.sleep(10)                                   # the readiness wait
+        return httpx.Response(200, json={})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(Camofox("http://camofox", c, user="u").open("https://x.org", "s"), 0.5)
+    assert closed == ["/tabs/t9"]
+
+
+async def test_snapshot_pages_are_joined():
+    pages = {0: {"snapshot": "- heading \"One\" [level=1]", "url": OKTA, "hasMore": True, "nextOffset": 5},
+             5: {"snapshot": "- paragraph: two", "url": OKTA, "hasMore": False}}
+    handler = lambda req: httpx.Response(200, json=pages[int(req.url.params["offset"])])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        text, url = await Camofox("http://camofox", c).snapshot_all("t1")
+    assert "One" in text and "two" in text and url == OKTA
+
+
+async def test_firefox_error_page_is_not_cached_as_the_site():
+    shell = lambda req: httpx.Response(200, json=crw_answer(OKTA_SHELL))
+    routes = {("pia-crw", "/v1/scrape"): shell, ("nord-crw", "/v1/scrape"): shell,
+              **camofox_routes(snapshot="- heading \"Hmm. We're having trouble finding that site.\" [level=1]\n"
+                                        + "- paragraph: " + "Try again later. " * 30,
+                               url="about:neterror?e=dnsNotFound")}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch(OKTA)
+    assert not page.ok and "camofox/browser: the browser could not load it (about:neterror)" in page.tried
+
+
+async def test_a_pdf_size_the_page_made_up_is_refused(fake_ocr):
+    lie = lambda req: httpx.Response(200, json={"ok": True, "result": {"length": 10 ** 9, "url": DOJ}})
+    routes = {("pia-crw", "/v1/scrape"): crw_scanned, **camofox_routes(snapshot="", url=DOJ, evaluate=lie)}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch(DOJ)
+    assert not page.ok and page.reason == "pdf_scanned" and "impossible PDF size" in page.error
+
+
+async def test_pdf_bytes_from_a_private_address_are_refused(fake_ocr):
+    def evaluate(req):
+        expr = json.loads(req.content)["expression"]
+        if expr.startswith("(async"):
+            return httpx.Response(200, json={"ok": True, "result": {"length": 8, "url": "http://127.0.0.1/a.pdf"}})
+        return httpx.Response(200, json={"ok": True, "result": base64.b64encode(b"%PDF-1.4").decode()})
+    routes = camofox_routes(snapshot="", url="", evaluate=evaluate)
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        with pytest.raises(TargetRefused):
+            await Fetcher(cfg(allow_private_targets=False), c)._pdf_bytes(DOJ)
+
+
+async def test_ocr_keeps_the_pages_it_read_when_time_runs_out(fake_ocr):
+    (fake_ocr / "tesseract").write_text('#!/bin/sh\ncase "$1" in *p1.png) echo "PAGE ONE TEXT";; *) exec sleep 30;; esac\n')
+    text, done, total = await ocr.ocr_pdf(SCAN, timeout=3)
+    assert (done, total) == (1, 2) and "PAGE ONE TEXT" in text and "stopped after page 1 of 2" in text
+
+
+async def test_pages_are_rendered_at_a_bounded_size(fake_ocr, tmp_path):
+    log = tmp_path / "args"
+    (fake_ocr / "pdftoppm").write_text(f'#!/bin/sh\necho "$@" >> {log}\nfor a; do last=$a; done; echo png > "$last.png"\n')
+    await ocr.ocr_pdf(SCAN, max_pixels=1800)
+    assert "-scale-to 1800" in log.read_text() and "-r " not in log.read_text()

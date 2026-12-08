@@ -27,14 +27,27 @@ def is_pdf(data: bytes) -> bool:
     return data[:1024].lstrip().startswith(b"%PDF-")
 
 
+# Address space each OCR process may use: a hostile page fails its own process, not the server.
+MEMORY_LIMIT = 1536 * 1024 * 1024
+
+
+def _limit_memory() -> None:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+
+
 async def _run(argv: list[str], timeout: float, cwd: str | None = None) -> bytes:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "OMP_THREAD_LIMIT": "1", "LC_ALL": "C.UTF-8"}
     proc = await asyncio.create_subprocess_exec(*argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
-                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                preexec_fn=_limit_memory)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), max(0.1, timeout))
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
         await proc.wait()
         raise
     if proc.returncode != 0:
@@ -50,7 +63,7 @@ async def page_count(path: str, timeout: float = 10) -> int:
     return int(m.group(1))
 
 
-async def ocr_pdf(data: bytes, max_pages: int = 15, timeout: float = 60, dpi: int = 200,
+async def ocr_pdf(data: bytes, max_pages: int = 15, timeout: float = 60, max_pixels: int = 2200,
                   lang: str = "eng") -> tuple[str, int, int]:
     """(markdown, pages read, pages in the PDF). Pages are headed `## Page N`. Raises OcrError
     when the tools are missing, the PDF is unreadable or no page yields text."""
@@ -73,9 +86,12 @@ async def ocr_pdf(data: bytes, max_pages: int = 15, timeout: float = 60, dpi: in
                 break
             stem = os.path.join(tmp, f"p{n}")
             try:
-                await _run(["pdftoppm", "-f", str(n), "-l", str(n), "-r", str(dpi), "-gray", "-png",
+                # -scale-to: the page's longer side in pixels, whatever size the PDF claims.
+                await _run(["pdftoppm", "-f", str(n), "-l", str(n), "-scale-to", str(max_pixels), "-gray", "-png",
                             "-singlefile", src, stem], left)
                 left = deadline - time.monotonic()
+                if left <= 0.5:
+                    break
                 text = (await _run(["tesseract", stem + ".png", "stdout", "-l", lang, "--psm", "3"],
                                    left)).decode(errors="replace")
             except asyncio.TimeoutError:

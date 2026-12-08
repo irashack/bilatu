@@ -1,6 +1,7 @@
 """Thin clients for the services Bilatu sits on: Degoog, crw, trawl and camofox-browser."""
 from __future__ import annotations
 
+import asyncio
 import html as html_lib
 import re
 from dataclasses import dataclass, field
@@ -129,10 +130,11 @@ def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
         return f"challenge page ({status or 'no status'})"
     if BLOCK_WORDS.search(body[:3000]) and chars < 1500:
         return f"challenge page ({status or 'no status'})"
-    if chars < min_chars:
-        return f"empty page ({status or 'no status'}, {chars} characters)"
+    # A short "turn JavaScript on" shell is named as such, so a browser gets its turn.
     if chars < 600 and NEEDS_JS.search(body[:4000] + html[:20000]):
         return f"empty page ({status or 'no status'}: it needs JavaScript)"
+    if chars < min_chars:
+        return f"empty page ({status or 'no status'}, {chars} characters)"
     if not raw_mode:
         from .boilerplate import verdict
         return verdict(body, status or "no status")
@@ -230,7 +232,7 @@ class Crw:
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
                     via=f"crw/{meta.get('renderedWith') or meta.get('renderer') or '?'}", error=error[:300],
                     landed=str(meta.get("url") or meta.get("finalUrl") or ""))
-        if "pdf_scanned" in error:
+        if re.match(r"\s*pdf_scanned\b", error):
             # The PDF downloaded, but it is page images with no text: not a refusal.
             page.reason = "pdf_scanned"
             return page
@@ -330,13 +332,16 @@ class Camofox:
 
     USER = "bilatu"
 
-    def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
+    def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None, user: str | None = None):
         self.base, self.client = base.rstrip("/"), client
+        # camofox-browser keeps one browser context (cookies, storage) per user id: the browse
+        # tools share USER; each automatic fetch gets a throwaway id of its own (drop_session).
+        self.user = user or self.USER
         # camofox-browser's API key (CAMOFOX_API_KEY), sent on every call.
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     async def _post(self, path: str, body: dict, timeout: float = 60) -> dict:
-        r = await self.client.post(f"{self.base}{path}", json={"userId": self.USER, **body},
+        r = await self.client.post(f"{self.base}{path}", json={"userId": self.user, **body},
                                    headers=self.headers, timeout=timeout)
         r.raise_for_status()
         return r.json() if r.content else {}
@@ -350,12 +355,47 @@ class Camofox:
             await self._post(f"/tabs/{tab}/wait", {"timeout": 15000}, timeout=30)
         except httpx.HTTPError:
             pass
+        except BaseException:
+            # Cancelled (a deadline) after the tab exists: close it, the caller never got its id.
+            await asyncio.shield(self._close_quietly(str(tab)))
+            raise
         return str(tab)
+
+    async def _close_quietly(self, tab: str) -> None:
+        try:
+            await self.close(tab)
+        except httpx.HTTPError:
+            pass
+
+    async def drop_session(self) -> None:
+        """Close this user id's browser context, its cookies and downloads (never USER's)."""
+        if self.user == self.USER:
+            return
+        try:
+            await self.client.request("DELETE", f"{self.base}/sessions/{self.user}", headers=self.headers, timeout=30)
+        except httpx.HTTPError:
+            pass
+
+    async def snapshot_all(self, tab: str, pages: int = 4) -> tuple[str, str]:
+        """Up to `pages` windows of the tab's snapshot, joined, and the URL it is on."""
+        parts, url, offset = [], "", 0
+        for _ in range(pages):
+            r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
+                                      params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
+            r.raise_for_status()
+            d = r.json()
+            parts.append(str(d.get("snapshot") or ""))
+            url = url or str(d.get("url") or "")
+            nxt = d.get("nextOffset")
+            if not d.get("hasMore") or not isinstance(nxt, int) or nxt <= offset:
+                break
+            offset = nxt
+        return "\n".join(parts), url
 
     async def snapshot(self, tab: str, offset: int = 0) -> tuple[str, str]:
         """The tab's snapshot and the URL it is on."""
         r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
-                                  params={"userId": self.USER, "offset": offset}, headers=self.headers, timeout=60)
+                                  params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
         r.raise_for_status()
         d = r.json()
         return str(d.get("snapshot") or d.get("tree") or d), str(d.get("url") or "")
@@ -372,13 +412,13 @@ class Camofox:
             pass
 
     async def screenshot(self, tab: str) -> bytes:
-        r = await self.client.get(f"{self.base}/tabs/{tab}/screenshot", params={"userId": self.USER},
+        r = await self.client.get(f"{self.base}/tabs/{tab}/screenshot", params={"userId": self.user},
                                   headers=self.headers, timeout=60)
         r.raise_for_status()
         return r.content
 
     async def close(self, tab: str) -> None:
-        await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.USER},
+        await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.user},
                                   headers=self.headers, timeout=30)
 
     async def evaluate(self, tab: str, expression: str, timeout_ms: int = 30000):
@@ -390,50 +430,78 @@ class Camofox:
             raise RuntimeError(str(d.get("error") or "evaluate failed")[:200])
         return d.get("result")
 
-    async def pdf_bytes(self, tab: str, max_bytes: int, timeout_ms: int = 30000) -> bytes:
-        """The PDF the tab shows in Firefox's viewer, read in pieces under camofox-browser's 1 MiB
-        evaluate cap: pdf.js's own copy of the document, or the URL fetched again in the page."""
+    async def pdf_bytes(self, tab: str, max_bytes: int, timeout_ms: int = 30000) -> tuple[bytes, str]:
+        """The PDF the tab shows in Firefox's viewer and the URL it came from, read in pieces under
+        camofox-browser's 1 MiB evaluate cap: pdf.js's own copy of the document (its size checked
+        first), or the URL fetched again in the page, streamed and cut off at `max_bytes`. The
+        page is untrusted, so every size it reports is checked here again."""
         import base64
         size = await self.evaluate(tab, PDF_LOAD.replace("MAX_BYTES", str(int(max_bytes))), timeout_ms)
         if not isinstance(size, dict) or size.get("error"):
             raise RuntimeError(str((size or {}).get("error") if isinstance(size, dict) else "no PDF in the tab"))
-        length, chunks = int(size["length"]), []
+        cap = (max_bytes + 2) // 3 * 4
+        length = size.get("length")
+        if not isinstance(length, int) or not 0 < length <= cap:
+            raise RuntimeError("the tab reported an impossible PDF size")
+        chunks, got = [], 0
         for offset in range(0, length, PDF_CHUNK):
             part = await self.evaluate(tab, f"window.__bilatuPdf.slice({offset}, {offset + PDF_CHUNK})", timeout_ms)
-            if not isinstance(part, str):
+            if not isinstance(part, str) or len(part) > PDF_CHUNK:
                 raise RuntimeError("the PDF went away while it was read")
+            got += len(part)
+            if got > cap:
+                raise RuntimeError("the PDF grew while it was read")
             chunks.append(part)
         try:
             await self.evaluate(tab, "delete window.__bilatuPdf, true", 5000)
         except (httpx.HTTPError, RuntimeError):
             pass
-        return base64.b64decode("".join(chunks))
+        data = base64.b64decode("".join(chunks), validate=True)
+        if len(data) > max_bytes:
+            raise RuntimeError(f"the PDF is over {max_bytes} bytes")
+        return data, str(size.get("url") or "")
 
 
 # Base64 characters per evaluate call: well under camofox-browser's 1 MiB result cap.
 PDF_CHUNK = 700_000
 # Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, or {error}.
 PDF_LOAD = r"""(async () => {
-  if (typeof window.__bilatuPdf !== 'string') {
-    let bytes = null, size = 0;
-    try {
-      const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
-      for (let i = 0; app && !app.pdfDocument && i < 40; i++) await new Promise(r => setTimeout(r, 250));
-      if (app && app.pdfDocument) bytes = await app.pdfDocument.getData();
-    } catch (e) { bytes = null; }
-    if (!bytes) {
-      const r = await fetch(location.href, {credentials: 'include'});
-      if (!r.ok) return {error: 'the PDF answered ' + r.status};
-      size = Number(r.headers.get('content-length') || 0);
-      if (size > MAX_BYTES) return {error: 'the PDF is ' + size + ' bytes, over MAX_BYTES'};
-      bytes = new Uint8Array(await r.arrayBuffer());
+  const max = MAX_BYTES;
+  let bytes = null;
+  try {
+    const app = window.PDFViewerApplication || (window.wrappedJSObject || {}).PDFViewerApplication;
+    for (let i = 0; app && !app.pdfDocument && i < 40; i++) await new Promise(r => setTimeout(r, 250));
+    if (app && app.pdfDocument) {
+      const info = await app.pdfDocument.getDownloadInfo();
+      if (!info || !(info.length > 0)) throw new Error('unknown size');
+      if (info.length > max) return {error: 'the PDF is ' + info.length + ' bytes, over ' + max};
+      bytes = await app.pdfDocument.getData();
     }
-    if (bytes.length > MAX_BYTES) return {error: 'the PDF is ' + bytes.length + ' bytes, over MAX_BYTES'};
-    let s = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    window.__bilatuPdf = btoa(s);
+  } catch (e) { bytes = null; }
+  if (!bytes) {
+    // location.href is where redirects already led: another redirect is refused, not followed.
+    const r = await fetch(location.href, {credentials: 'include', redirect: 'error'});
+    if (!r.ok) return {error: 'the PDF answered ' + r.status};
+    if (Number(r.headers.get('content-length') || 0) > max) return {error: 'the PDF is over ' + max + ' bytes'};
+    const reader = r.body.getReader(), parts = [];
+    let n = 0;
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > max) { reader.cancel(); return {error: 'the PDF is over ' + max + ' bytes'}; }
+      parts.push(value);
+    }
+    bytes = new Uint8Array(n);
+    let at = 0;
+    for (const p of parts) { bytes.set(p, at); at += p.length; }
   }
-  return {length: window.__bilatuPdf.length};
+  if (bytes.length > max) return {error: 'the PDF is ' + bytes.length + ' bytes, over ' + max};
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  // Always written afresh: a value the page left there is never read.
+  window.__bilatuPdf = btoa(s);
+  return {length: window.__bilatuPdf.length, url: location.href};
 })()"""
 
 # Accessibility-snapshot roles that are controls, not text.

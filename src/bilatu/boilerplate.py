@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import re
 
-# One CSS rule: a selector list, then a declaration block with at least one `property: value`.
-CSS_RULE = re.compile(r"[^{}\n;]{1,300}\{[^{}]*?[\w-]+\s*:[^{}]*\}")
+# A selector list and one brace block (possessive: no backtracking, linear in the text); a block
+# counts as a CSS rule when it holds a `property: value` declaration (_is_rule).
+CSS_BLOCK = re.compile(r"[^{}\n;]{1,300}+\{[^{}]*+\}")
+CSS_DECL = re.compile(r"[\w-]\s*:")
+FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})", re.M)
 # Consent managers' own markup and selectors.
 CMP_NAME = re.compile(r"onetrust|optanon|ot-sdk|ot-pc|cookielaw\.org|cookiebot|didomi|truste|usercentrics|"
                       r"quantcast|iubenda|cookieyes|osano|termly|cc-window|cookie-?consent|consent-?banner", re.I)
@@ -18,6 +21,10 @@ CONSENT_START = re.compile(
     r"we use cookies|this (?:web ?)?site uses cookies|we and our partners use|privacy preference center|"
     r"cookie (?:settings|preferences|consent|notice|policy)|manage (?:cookie|consent|privacy) (?:preferences|settings)|"
     r"your privacy choices|your privacy|by clicking .{0,40}accept", re.I)
+# A consent panel's own buttons: a span needs two different ones (a cookie policy page has none).
+CONSENT_BUTTON = re.compile(r"confirm my choices|allow all|accept all(?: cookies)?|reject all|"
+                            r"save (?:my )?(?:settings|preferences|choices)|necessary cookies only|accept cookies|"
+                            r"i accept|powered by (?:onetrust|cookiebot|didomi|usercentrics)", re.I)
 # Lines a consent panel ends with (its buttons and the manager's credit).
 CONSENT_END = re.compile(
     r"powered by (?:onetrust|cookiebot|didomi|usercentrics)|confirm my choices|allow all|accept all(?: cookies)?|"
@@ -39,43 +46,87 @@ def _words(text: str) -> int:
     return len(re.findall(r"\w", text))
 
 
+def _rules(text: str) -> list[re.Match]:
+    return [m for m in CSS_BLOCK.finditer(text) if CSS_DECL.search(m.group(0))]
+
+
+def _runs(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each run of three or more CSS rules separated only by whitespace."""
+    runs, start, end, count = [], -1, -1, 0
+    for m in _rules(text):
+        if count and text[end:m.start()].strip() == "":
+            end, count = m.end(), count + 1
+            continue
+        if count >= 3:
+            runs.append((start, end))
+        start, end, count = m.start(), m.end(), 1
+    if count >= 3:
+        runs.append((start, end))
+    return runs
+
+
+def _outside_fences(text: str) -> list[tuple[str, bool]]:
+    """`text` cut into (piece, inside a fenced code block)."""
+    pieces, inside, at = [], False, 0
+    for m in FENCE.finditer(text):
+        pieces.append((text[at:m.start()], inside))
+        at, inside = m.start(), not inside
+    pieces.append((text[at:], inside))
+    return pieces
+
+
 def strip_css(text: str, force: bool = False) -> str:
-    """Drop runs of CSS rules: those that name a consent manager, or (with `force`) all of them.
-    A short run (one rule in a code example) is kept."""
-    def drop(m: re.Match) -> str:
-        run = m.group(0)
-        if len(CSS_RULE.findall(run)) < 3:
-            return run
-        return "\n" if force or CMP_NAME.search(run) else run
-    return re.sub(r"(?:" + CSS_RULE.pattern + r"\s*){3,}", drop, text)
+    """Drop runs of three or more CSS rules: those that name a consent manager, or (with `force`)
+    all of them outside fenced code. A rule or two, and a CSS example in a code block, stay."""
+    out = []
+    for piece, fenced in _outside_fences(text):
+        kept, at = [], 0
+        for start, end in _runs(piece):
+            run = piece[start:end]
+            if CMP_NAME.search(run) or (force and not fenced):
+                kept.append(piece[at:start] + "\n")
+                at = end
+        kept.append(piece[at:])
+        out.append("".join(kept))
+    return "".join(out)
 
 
 def css_share(text: str) -> float:
-    """The share of `text`'s characters that are CSS rules."""
+    """The share of `text`'s characters that are CSS rules outside fenced code (a consent
+    manager's CSS counts anywhere)."""
     if not text:
         return 0.0
-    return sum(len(m.group(0)) for m in CSS_RULE.finditer(text)) / len(text)
+    css = 0
+    for piece, fenced in _outside_fences(text):
+        css += sum(len(m.group(0)) for m in _rules(piece) if not fenced or CMP_NAME.search(m.group(0)))
+    return css / len(text)
+
+
+# How far a consent panel can reach, in lines, and how many candidate starts and ends are tried:
+# the scan stays bounded whatever the page.
+SPAN_LINES, SPAN_TRIES = 400, 40
 
 
 def _consent_span(lines: list[str]) -> tuple[int, int] | None:
-    """The first..last line of a consent panel, when the lines between are mostly consent text and
-    there are at least three consent markers; None otherwise."""
-    starts = [i for i, line in enumerate(lines) if CONSENT_START.search(line)]
+    """The first..last line of a consent panel: a span from a consent opener to a consent ending,
+    at most SPAN_LINES long, whose lines are mostly consent text, with at least three consent
+    markers and two different consent buttons. None otherwise."""
+    word = [bool(CONSENT_WORD.search(line) or CONSENT_END.search(line)) for line in lines]
+    text = [bool(re.search(r"\w", line)) for line in lines]
+    marker = [bool(CONSENT_START.search(line) or CONSENT_END.search(line)) for line in lines]
+    button = [(m.group(0).lower() if (m := CONSENT_BUTTON.search(line)) else "") for line in lines]
+    starts = [i for i, line in enumerate(lines) if CONSENT_START.search(line)][:SPAN_TRIES]
     ends = [i for i, line in enumerate(lines) if CONSENT_END.search(line)]
-    if not starts or not ends:
-        return None
     for start in starts:
-        after = [e for e in ends if e >= start]
-        if not after:
-            continue
-        # The furthest end whose span stays consent-dense.
+        after = [e for e in ends if start <= e < start + SPAN_LINES][-SPAN_TRIES:]
         for end in reversed(after):
-            body = [line for line in lines[start:end + 1] if re.search(r"\w", line)]
-            if not body:
+            rows = [i for i in range(start, end + 1) if text[i]]
+            if not rows:
                 continue
-            dense = sum(1 for line in body if CONSENT_WORD.search(line) or CONSENT_END.search(line)) / len(body)
-            markers = sum(1 for line in body if CONSENT_START.search(line) or CONSENT_END.search(line))
-            if dense >= 0.3 and markers >= 3:
+            dense = sum(word[i] for i in rows) / len(rows)
+            markers = sum(marker[i] for i in rows)
+            buttons = {button[i] for i in rows if button[i]}
+            if dense >= 0.3 and markers >= 3 and len(buttons) >= 2:
                 return start, end
     return None
 
@@ -97,9 +148,9 @@ def strip_consent(markdown: str) -> str:
     # Single-line cookie notices that sit alone ("We use cookies ... Accept").
     out = re.sub(r"(?im)^[^\n]{0,80}(?:we use cookies|this (?:web ?)?site uses cookies)[^\n]{0,600}$\n?",
                  lambda m: "" if len(m.group(0)) < 700 and re.search(
-                     r"accept|consent|settings|preferences|policy|learn more", m.group(0), re.I) else m.group(0), out)
+                     r"\baccept|\bagree|\bconsent|got it|dismiss|reject all|cookie settings|manage preferences", m.group(0), re.I) else m.group(0), out)
     # A fence left holding nothing.
-    out = re.sub(r"(?m)^```[^\n]*\n(?:\s*\n)*```\s*$\n?", "", out)
+    out = re.sub(r"(?m)^```[^\n]*\n(?:[ \t]*\n)*```[ \t]*$\n?", "", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip() + ("\n" if out.strip() else "")
 
 
@@ -121,7 +172,7 @@ def verdict(text: str, status: int | str = "no status") -> str:
     left = _words(cleaned)
     if APP_SHELL.search(text) and left < 3000:
         return f"empty page ({status}: the app shell never rendered)"
-    if left < 1500 and left < total * 0.5:
+    if left < 400 and left < total * 0.5:
         what = "CSS" if css_share(text) > 0.3 else "a cookie banner"
         return f"boilerplate page ({status}: {what}, {left} characters of content)"
     return ""

@@ -266,8 +266,11 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     async def healthz(request: Request) -> Response:
         rr = state.reranker
         rerank = "off" if rr is None else ("broken: " + rr.broken if rr.broken else "on")
+        from . import ocr
+        missing = ocr.available()
+        ocr_state = "off" if not cfg.ocr or not cfg.camofox else (f"missing: {missing}" if missing else "on")
         return JSONResponse({"ok": True, "version": __version__, "lanes": [lane.name for lane in cfg.lanes],
-                             "rerank": rerank})
+                             "rerank": rerank, "ocr": ocr_state})
 
     @mcp.custom_route("/v1/search", methods=["GET"])
     async def rest_search(request: Request) -> Response:

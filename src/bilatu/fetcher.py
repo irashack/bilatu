@@ -9,12 +9,14 @@ import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
 import httpx
 
 from . import boilerplate, ocr
-from .backends import Camofox, Crw, Page, Trawl, _scrub, html_text, judge, readable_chars, snapshot_markdown
+from .backends import (Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
+                       snapshot_markdown)
 from .htmlmd import html_markdown
 from .tidy import tidy
 from .config import Config, Lane
@@ -136,7 +138,6 @@ class Fetcher:
                         page.note = "rendered in the browser"
                         self.cache.put(key, page, self.cfg.fetch_cache_ttl)
                         return page
-                    last = page if not last else last
         if last is None:
             return Page(url, error="no lane has a tool configured", tried=tried)
         if last.reason == "pdf_scanned":
@@ -154,20 +155,26 @@ class Fetcher:
         return page
 
     def camofox(self) -> Camofox:
-        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key())
+        """A camofox-browser client with a browser context of its own: cookies a site sets during
+        one automatic fetch never reach another caller's (drop_session closes it)."""
+        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key(), user=f"bilatu-auto-{uuid.uuid4().hex[:16]}")
 
     async def _browser(self, url: str) -> Page:
         """The page as camofox-browser renders it, from its accessibility snapshot."""
         cam = self.camofox()
-        tab = await cam.open(url, "bilatu-fetch")
         try:
-            snap, landed = await cam.snapshot(tab)
-            await check_landing(landed, self.cfg.allow_private_targets)
-        finally:
+            tab = await cam.open(url, "fetch")
             try:
-                await cam.close(tab)
-            except httpx.HTTPError:
-                pass
+                snap, landed = await cam.snapshot_all(tab)
+                if landed.startswith(("http://", "https://")):
+                    await check_landing(landed, self.cfg.allow_private_targets)
+            finally:
+                await asyncio.shield(cam._close_quietly(tab))
+        finally:
+            await asyncio.shield(cam.drop_session())
+        if not landed.startswith(("http://", "https://")):
+            # Firefox's own error page (about:neterror) is not the site's.
+            return Page(url, error=f"the browser could not load it ({landed.split('?')[0] or 'no URL'})")
         page = Page(url, status=200, markdown=snapshot_markdown(snap), via="camofox/browser", landed=landed)
         title = re.search(r'(?m)^\s*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
         page.title = title.group(1) if title else ""
@@ -188,21 +195,22 @@ class Fetcher:
             return failed("OCR needs camofox-browser to download it")
         if missing := ocr.available():
             return failed(f"OCR tools missing ({missing})")
+        # One budget for the download and every page. The download is cut off at it; OCR keeps
+        # the pages it read when time runs out (ocr_pdf owns that deadline).
+        deadline = time.monotonic() + self.cfg.ocr_timeout
         try:
-            async with asyncio.timeout(self.cfg.ocr_timeout):
-                started = time.monotonic()
-                data = await self._pdf_bytes(url)
-                left = self.cfg.ocr_timeout - (time.monotonic() - started)
-                text, done, total = await ocr.ocr_pdf(data, self.cfg.ocr_max_pages, left, self.cfg.ocr_dpi,
-                                                      self.cfg.ocr_lang)
-        except TimeoutError:
-            return failed(f"OCR ran out of time ({self.cfg.ocr_timeout:g} s)")
+            try:
+                data = await asyncio.wait_for(self._pdf_bytes(url), self.cfg.ocr_timeout)
+            except asyncio.TimeoutError:
+                return failed(f"the download ran out of time ({self.cfg.ocr_timeout:g} s)")
+            text, done, total = await ocr.ocr_pdf(data, self.cfg.ocr_max_pages, deadline - time.monotonic(),
+                                                  self.cfg.ocr_max_pixels, self.cfg.ocr_lang)
         except TargetRefused:
             raise
         except ocr.OcrError as exc:
             return failed(str(exc))
-        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            return failed(_scrub(f"could not download it in the browser: {exc}"[:200]))
+        except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            return failed(_scrub(f"could not download it in the browser: {type(exc).__name__}: {exc}"[:200]))
         note = f"no text layer, OCR'd ({done} of {total} pages)"
         tried.append(f"ocr: {note}")
         page = Page(url, status=200, markdown=text, content_type="application/pdf", via="camofox/ocr",
@@ -212,16 +220,18 @@ class Fetcher:
 
     async def _pdf_bytes(self, url: str) -> bytes:
         cam = self.camofox()
-        tab = await cam.open(url, "bilatu-ocr")
         try:
-            _, landed = await cam.snapshot(tab)
-            await check_landing(landed, self.cfg.allow_private_targets)
-            data = await cam.pdf_bytes(tab, self.cfg.ocr_max_bytes)
-        finally:
+            tab = await cam.open(url, "ocr")
             try:
-                await cam.close(tab)
-            except httpx.HTTPError:
-                pass
+                _, landed = await cam.snapshot(tab)
+                await check_landing(landed, self.cfg.allow_private_targets)
+                data, source = await cam.pdf_bytes(tab, self.cfg.ocr_max_bytes)
+                # The URL the bytes came from, as the tab reported it after reading them.
+                await check_landing(source, self.cfg.allow_private_targets)
+            finally:
+                await asyncio.shield(cam._close_quietly(tab))
+        finally:
+            await asyncio.shield(cam.drop_session())
         if not ocr.is_pdf(data):
             raise ValueError("the browser's copy is not a PDF")
         return data
@@ -273,7 +283,7 @@ class Fetcher:
             page.blocked, page.error = True, why
             if RENDER_CLASS.search(why):
                 page.reason = "needs_render"
-        elif not raw and page.markdown:
+        elif not raw and page.markdown and not not_html(page.content_type, page.markdown, page.raw):
             page.markdown = boilerplate.strip(page.markdown)
         return page
 
