@@ -8,6 +8,8 @@ import html as htmllib
 import logging
 import re
 from typing import TYPE_CHECKING
+
+import httpx
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 if TYPE_CHECKING:
@@ -133,7 +135,7 @@ class LaneSearch:
         try:
             page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True),
                                           self.timeout)
-        except (asyncio.TimeoutError, ValueError, RuntimeError, OSError) as exc:
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             log.info("lane search %s failed: %s", name, type(exc).__name__)
             return []
         if not page.ok:

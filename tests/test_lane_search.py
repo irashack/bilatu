@@ -90,6 +90,16 @@ def test_one_engine_blocked_the_other_answers():
     assert [r["engines"] for r in rows] == [["yahoo"], ["yahoo"]]
 
 
+def test_one_engine_crashing_keeps_the_others_results():
+    def crw(req):
+        if "duckduckgo" in json.loads(req.content)["url"]:
+            raise httpx.ReadError("reset")
+        return crw_engines(ENGINE_PAGES)(req)
+    state = state_with({("pia-crw", "/v1/scrape"): crw, ("nord-crw", "/v1/scrape"): crw},
+                       degoog=None, lane_search=("duckduckgo", "yahoo"))
+    assert [r["engines"] for r in asyncio.run(state.search("linux kernel", 8))] == [["yahoo"], ["yahoo"]]
+
+
 def test_lanes_alone_and_news_is_not_theirs():
     routes = {("pia-crw", "/v1/scrape"): crw_engines(ENGINE_PAGES)}
     state = state_with(routes, degoog=None, lane_search=("yahoo",))
