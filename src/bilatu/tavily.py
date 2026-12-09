@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .backends import Crw, html_text, judge
+from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 
 MAX_EXTRACT_URLS = 20
@@ -365,6 +366,8 @@ def register(mcp, state) -> None:
                 return _error(exc.status, str(exc))
             except TargetRefused as exc:
                 return _error(400, str(exc))
+            except SearchDegraded as exc:
+                return _error(503, str(exc))
             except (httpx.HTTPError, RuntimeError) as exc:
                 # The exception's text can name internal backends: give only its kind.
                 detail = str(exc) if isinstance(exc, RuntimeError) and "not configured" in str(exc) else type(exc).__name__

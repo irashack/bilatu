@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import html as html_lib
 import logging
+import os
 import re
 import time
 import uuid
@@ -28,6 +29,7 @@ from starlette.responses import JSONResponse, Response
 from .backends import Crw, judge
 from .excerpt import excerpt
 from .htmlmd import html_markdown
+from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.firecrawl")
@@ -206,6 +208,10 @@ class Firecrawl:
         self.state = state
         self.cfg = state.cfg
         self.crawls: dict[str, Crawl] = {}
+        from .changes import Snapshots
+        changes = self.cfg.changes_dir or (os.path.join(os.path.dirname(self.cfg.state_file) or ".", "changes")
+                                           if self.cfg.state_file else None)
+        self.snapshots = Snapshots(changes, self.cfg.max_chars)
 
     # --- shared ----------------------------------------------------------------------------
 
@@ -282,6 +288,13 @@ class Firecrawl:
         if "://" not in url:
             url = "https://" + url
         formats, unsupported = formats_of(body)
+        from .changes import options_of
+        tracking = options_of(body, version)
+        if tracking is not None:
+            unsupported.remove("changeTracking")
+            unsupported += [f"changeTracking mode {m}" for m in tracking["modes"] if m != "git-diff"]
+            if "markdown" not in formats:
+                formats.append("markdown")         # what is compared
         timeout = _timeout_seconds(body, 60000 if version == 2 else 30000)
         requested = any(key in body for key in ("query", "maxChars", "max_chars"))
         query = body.get("query", "")
@@ -290,8 +303,12 @@ class Firecrawl:
             raise FirecrawlError(400, "query must be a string and maxChars a positive integer")
         if requested and "markdown" not in formats:
             formats.append("markdown")
-        doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0,
+        # A tracked scrape compares the page as it is now, never a cached copy.
+        doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0 or tracking is not None,
                                   excerpt_requested=requested)
+        if tracking is not None:
+            doc["changeTracking"] = self.snapshots.track(
+                _owner(request), url, doc["markdown"], doc["metadata"]["statusCode"], tracking)
         if requested:
             doc["markdown"], doc["excerpt"] = excerpt(doc["markdown"], query, min(limit, self.cfg.max_chars),
                                                       doc["metadata"]["title"])
@@ -366,10 +383,22 @@ class Firecrawl:
                     return
             item.update(doc)
 
+        found: dict[str, list[dict]] = {}
+        degraded: list[SearchDegraded] = []
+        for kind in ("web", "news"):
+            if kind in sources:
+                try:
+                    found[kind] = await rows_for(kind)
+                except SearchDegraded as exc:
+                    found[kind] = []
+                    degraded.append(exc)
+                    warnings.append(f"{kind} {exc}")
+        if degraded and len(degraded) == len([k for k in ("web", "news") if k in sources]):
+            raise degraded[0]         # nothing was found anywhere: an error, not an empty success
         web = [{"url": r["url"], "title": r["title"], "description": r["snippet"], "position": i + 1}
-               for i, r in enumerate(await rows_for("web"))] if "web" in sources else []
+               for i, r in enumerate(found.get("web", []))]
         news = [{"url": r["url"], "title": r["title"], "snippet": r["snippet"], "position": i + 1}
-                for i, r in enumerate(await rows_for("news"))] if "news" in sources else []
+                for i, r in enumerate(found.get("news", []))]
         if formats:
             await asyncio.gather(*(enrich(item) for item in web + news))
 
@@ -559,6 +588,8 @@ def register(mcp, state) -> Firecrawl:
             return _error(exc.status, str(exc))
         except TargetRefused as exc:
             return _error(400, str(exc))
+        except SearchDegraded as exc:
+            return _error(503, str(exc))
         except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
             # The exception's text can name internal backends: it stays in the log.
             log.info("firecrawl request failed: %s", type(exc).__name__)

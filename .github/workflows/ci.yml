@@ -42,6 +42,24 @@ jobs:
           test "$(docker run --rm --entrypoint printenv "bilatu-ci:$SHA" ORT_DISABLE_TELEMETRY)" = 1
           docker rmi -f "bilatu-ci:$SHA" >/dev/null
 
+  # The lane search's parsers against DuckDuckGo's and Yahoo's real results pages, from this
+  # runner's address. Advisory: an engine may refuse a datacenter address, and a markup change
+  # there must not stop a merge, but a failure here says to look at engines.py.
+  engines-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Results pages still parse
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/src:ro" -w /tmp -e BILATU_LIVE_ENGINES=1 \
+            docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 \
+            sh -ec 'cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q -rA -s tests/test_lane_search.py -k live'
+
   # The scanned-PDF download against the real camofox-browser (Camoufox) image Bilatu deploys,
   # not a stand-in: Camoufox's isolated world and its Xrays are what broke OCR live (#5972).
   camofox-live:

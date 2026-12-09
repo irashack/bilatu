@@ -85,6 +85,12 @@ class Config:
     # A SearXNG (or Degoog in its SearXNG mode) JSON search API. With degoog set too, it is the
     # fallback when Degoog fails or finds nothing.
     searxng: str | None = None
+    # The lane search, tried after degoog and searxng (or alone when neither is set): these
+    # engines' own results pages, read through the lanes and parsed ("duckduckgo", "yahoo").
+    # Free, no API key. Empty: off.
+    lane_search: tuple[str, ...] = ("duckduckgo", "yahoo")
+    # Seconds one engine's results page may take, lanes and pacing included.
+    lane_search_timeout: float = 25.0
     camofox: str | None = None
     # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
     camofox_key_file: str | None = None
@@ -102,6 +108,9 @@ class Config:
     crw_timeout: float = 40.0
     trawl_timeout: float = 45.0
     search_cache_ttl: float = 600.0
+    # Where Firecrawl change tracking keeps each tracked page's last snapshot (empty: a
+    # "changes" directory beside state_file, or memory only without one).
+    changes_dir: str | None = None
     cache_entries: int = 2000
     # Where the per-domain lane memory survives restarts (empty: memory only).
     state_file: str | None = None
@@ -163,6 +172,11 @@ def load(path: str | os.PathLike | None = None) -> Config:
         if lane.trawl and (lane.proxy or lane.trawl_proxy_file) and lane.trawl.rstrip("/") in direct:
             raise ValueError(f"bilatu: lane {lane.name!r} hands its proxy to the trawl a lane without a proxy "
                              "uses; give proxy lanes their own trawl, run with SCRAPE_MIN_TIER=4")
+    from .engines import ENGINES
+    data["lane_search"] = tuple(data.get("lane_search", Config.lane_search))
+    if unknown_engines := [e for e in data["lane_search"] if e not in ENGINES]:
+        raise ValueError(f"bilatu: unknown lane_search engines: {', '.join(unknown_engines)} "
+                         f"(known: {', '.join(ENGINES)})")
     known = {f for f in Config.__dataclass_fields__ if f not in ("lanes", "extra")}
     unknown = set(data) - known
     if unknown:

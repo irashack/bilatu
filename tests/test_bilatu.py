@@ -6,7 +6,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from bilatu import server
-from bilatu.backends import looks_blocked, sniff_type
+from bilatu.backends import judge, looks_blocked, sniff_type
 from bilatu.config import Config, Lane
 from bilatu.fetcher import Fetcher
 from bilatu.guard import TargetRefused, check_target, site_of
@@ -18,7 +18,7 @@ def cfg(**kw):
     base = dict(lanes=(Lane("pia", "http://pia-crw", "http://pia-trawl"),
                        Lane("nord", "http://nord-crw", "http://nord-trawl")),
                 degoog="http://degoog", camofox="http://camofox", per_domain_interval=0,
-                allow_private_targets=True, ladder="lane-first")
+                allow_private_targets=True, ladder="lane-first", lane_search=())
     base.update(kw)
     return Config(**base)
 
@@ -162,7 +162,9 @@ def test_empty_search_is_not_cached_and_fresh_skips_the_cache(tmp_path, monkeypa
         seen.append(1)
         return httpx.Response(200, json={"results": answers[len(seen) - 1]})
     with make_client(tmp_path, monkeypatch, {("degoog", "/api/search"): degoog}, tokens=False) as client:
-        assert client.get("/v1/search", params={"q": "hedgehog"}).json()["results"] == []
+        r = client.get("/v1/search", params={"q": "hedgehog"})          # empty is degraded, not success
+        assert r.status_code == 503 and r.json()["degraded"] and "degoog: empty" in r.json()["error"]
+        assert r.headers["retry-after"] == "60" and "results" not in r.json()
         r = client.get("/v1/search", params={"q": "hedgehog"})          # the empty answer was not kept
         assert r.json()["results"][0]["title"] == "Hedgehog" and len(seen) == 2
         client.get("/v1/search", params={"q": "hedgehog"})
@@ -443,3 +445,12 @@ def test_rest_fetch_excerpt(tmp_path, monkeypatch):
         assert focused["excerpt"]["mode"] == "query" and "Answer" in focused["markdown"]
         for bad in ("abc", "-2", "2.5"):
             assert client.get("/v1/fetch", params={"url": url, "max_chars": bad}).status_code == 400
+
+
+def test_altcha_captcha_is_a_refusal():
+    """A search engine's ALTCHA wall, as crw's Camoufox read it through a VPN exit."""
+    md = ("# Captcha\n\n[![Mojeek](/logos/logo_cc.svg)](https://www.mojeek.com/)\n\n# Verification required\n\n"
+          "Please complete the challenge to continue.\n\nI'm not a robot\n\n[](https://altcha.org)\n\n"
+          "Protected by [ALTCHA](https://altcha.org/)\n\nWaiting for verification.")
+    assert judge(200, md) != ""
+    assert looks_blocked(200, md)

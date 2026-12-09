@@ -18,11 +18,11 @@ for "search", and the hound in the logo is an *erbi txakur*, the Basque scent ho
 Molebridge is the recommended way to run the exits, not
 a requirement: any exit that a crw or trawl can send its traffic through works.
 
-Bilatu doesn't scrape anything itself. It sits on top of open-source tools that each do one job well:
+Bilatu doesn't scrape pages itself. It sits on top of open-source tools that each do one job well:
 
 | Job | Backend |
 |---|---|
-| Search | [Degoog](https://github.com/degoog-org/degoog) metasearch (several engines, merged), or any [SearXNG](https://github.com/searxng/searxng) instance, or both (SearXNG as the fallback) |
+| Search | [Degoog](https://github.com/degoog-org/degoog) metasearch (several engines, merged), or any [SearXNG](https://github.com/searxng/searxng) instance, or both (SearXNG as the fallback); then DuckDuckGo's and Yahoo's own results pages, read through the lanes |
 | Read a page | [crw](https://github.com/fastcrw/crw): plain HTTP, a Chrome-fingerprint HTTP tier, [LightPanda](https://github.com/lightpanda-io/browser), then [Camoufox](https://github.com/daijro/camoufox) |
 | Pages that resist | [trawl](https://github.com/germondai/trawl), as a fallback |
 | Clicks and typing | [camofox-browser](https://github.com/redf0x1/camofox-browser): tabs, accessibility snapshots with element refs |
@@ -81,12 +81,26 @@ Bilatu doesn't scrape anything itself. It sits on top of open-source tools that 
   and point `rerank_model` at a directory holding `model.onnx` and `tokenizer.json`.
   Bilatu sets `ORT_DISABLE_TELEMETRY=1` before onnxruntime loads, so the runtime's Microsoft
   telemetry stays off: the reranker makes no network connections.
+- **An empty search is a failure.** When every search backend fails or finds nothing, the search
+  answers with an error, `search degraded`, naming each backend and what it did, not a success
+  with no results: the MCP tool fails with that text, `/v1/search` and SearXNG's, Tavily's and
+  Firecrawl's search answer 503. A caller knows to retry later rather than take "nothing found"
+  as an answer, and a degraded answer is never cached.
+- **A search lane that needs no service.** After Degoog and SearXNG, Bilatu reads DuckDuckGo's
+  HTML results page and Yahoo's results page itself, both at once, through the lanes (the
+  lanes' exits, not the metasearch backend's), and merges them (`lane_search`, on by default; web
+  search only). No API key and no account. It is the fallback when the metasearch backend or its
+  exit is down, and the only search with neither configured.
+- **Metrics.** `GET /metrics` (Prometheus text, no token, counts and times only): searches by
+  outcome (`ok`, `fallback`, `degraded`), each backend's answers (`results`, `empty`, `failed`),
+  and when a search last found results and last came back degraded. `/healthz` shows the last
+  search's outcome. Alert on `increase(bilatu_searches_total{outcome="degraded"}[15m])`.
 - **A deadline.** One fetch takes at most `fetch_deadline` seconds (90), its wait for a turn at
   the site included. Then the ladder stops and the answer is the usual refusal, with `tried`
   listing what ran and that it ran out of time, so an MCP or Tavily client never hangs. A scanned
   PDF's OCR has its own `ocr_timeout` on top, so such a fetch can take up to the two together.
 - **Manners.** One request at a time per site, with a minimum interval between requests. Pages and
-  searches are cached (an empty search result isn't, and `fresh` skips the cache). Crawls obey robots.txt. A refusal comes back as a refusal and is never
+  searches are cached (`fresh` skips the cache). Crawls obey robots.txt. A refusal comes back as a refusal and is never
   retried in a loop.
 - **Safety.** Targets that resolve to private, loopback or link-local addresses are refused. Proxy
   passwords are read from files and scrubbed from errors. Clients authenticate with tokens.
@@ -177,10 +191,11 @@ REST (for apps):
 
 | Endpoint | Returns |
 |---|---|
-| `GET /v1/search?q=` | JSON results (`&fresh=1` skips the cache) |
+| `GET /v1/search?q=` | JSON results (`&fresh=1` skips the cache), or `degraded` and `error` with status 503 when every search backend failed or found nothing |
 | `GET /v1/fetch?url=` | JSON with `markdown`, or `blocked`/`error`/`tried` and status 502 |
 | `GET /v1/raw?url=` | The page as the site sent it, with its content type. A feed reader can subscribe to `…/v1/raw?url=<feed>` |
-| `GET /healthz` | Liveness, no token |
+| `GET /healthz` | Liveness, no token; `search` is the last search's outcome |
+| `GET /metrics` | Prometheus counters, no token |
 
 Fetched Markdown pages are tidied to drop skip links, share and ad lines, empty-alt images, menu link farms, copy-button text, and empty or link-only "related" sections.
 
@@ -208,7 +223,7 @@ client.search("linux kernel release", search_depth="advanced")
 ```
 
 The key may come as `Authorization: Bearer` or as `api_key` in the JSON body. Errors use
-Tavily's shape (`{"detail": {"error": ...}}`, with 400, 401 or 502). What Bilatu has no
+Tavily's shape (`{"detail": {"error": ...}}`, with 400, 401, 502, or 503 for a degraded search). What Bilatu has no
 counterpart for is accepted and left out: `include_answer` returns `"answer": null` (Bilatu runs
 no language model), `include_images` returns an empty list, crawl `instructions` and time filters
 are ignored, and `include_usage` reports zero credits.
@@ -233,14 +248,27 @@ fc.scrape("https://example.org", formats=["markdown"])
 Errors use Firecrawl's shape (`{"success": false, "error": ...}`): 400 for a bad request or a
 refused address, 401, 403 when every lane was refused (a blocked page), 408 when it ran out of
 time, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
-lane returned the page. The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
-counterpart for (`screenshot`, `json`, `summary`, `changeTracking` and the like) and page
+lane returned the page, 503 when every search backend failed or found nothing (a v2 search for
+`web` and `news` where only one found something answers with it and a `warning`). The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
+counterpart for (`screenshot`, `json`, `summary` and the like) and page
 `actions` are accepted and left out, with a `warning`; usage is reported as zero credits.
+
+**Change tracking** (Firecrawl's `changeTracking` format): a scrape with `{"type":
+"changeTracking", "modes": ["git-diff"], "tag": "..."}` in v2's `formats` (v1: the name
+`changeTracking` and `changeTrackingOptions`) reads the page fresh, compares its markdown with
+the last tracked scrape of that URL and answers `changeTracking` with `previousScrapeAt`,
+`changeStatus` (`new`, `same`, `changed`, or `removed` when it now answers 404 or 410) and, in
+`git-diff` mode, `diff.text` and `diff.json` as Firecrawl gives them. History is kept per token
+and `tag`, in `changes_dir` (by default a `changes` directory beside `state_file`), and never
+expires. `visibility` is always `visible`, and `json` mode (a language model's field comparison)
+is left out with a warning. Run the scrape on a schedule (cron, a feed reader, an agent's task)
+to watch a page; Bilatu has no scheduler or webhooks of its own.
 
 SearXNG-compatible, for apps that take a SearXNG URL (Open WebUI, Perplexica and the like):
 `GET /search?q=<query>&format=json` (`categories=news` for news) answers in SearXNG's JSON shape.
 Give the app `http://anything:<token>@bilatu:8080/search?q=<query>` when it takes only a URL;
-HTTP Basic carries the token. Only the first page is served (`pageno` above 1 is empty).
+HTTP Basic carries the token. Only the first page is served (`pageno` above 1 is empty). A
+degraded search answers 503 with each backend's result in `unresponsive_engines`.
 
 Authenticate with `Authorization: Bearer <token>`, or HTTP Basic with the token as the password
 (feed readers can send Basic).
@@ -252,6 +280,10 @@ Authenticate with `Authorization: Bearer <token>`, or HTTP Basic with the token 
 degoog = "http://degoog:4444"     # Degoog's native API
 searxng = "http://searxng:8080"   # SearXNG's JSON API (format=json enabled); the fallback when Degoog
                                   # fails or finds nothing, or the only search backend without degoog
+lane_search = ["duckduckgo", "yahoo"]   # engines' results pages read through the lanes, after degoog
+                                         # and searxng (the default; [] turns it off)
+lane_search_timeout = 25       # seconds one engine's results page may take
+changes_dir = "/data/changes"  # Firecrawl change tracking's snapshots (default: beside state_file)
 camofox = "http://camofox:9377"
 camofox_key_file = "/run/secrets/camofox-key"   # camofox-browser's API key, sent as a Bearer token
 per_domain_interval = 2.0      # seconds between requests to one site
@@ -345,7 +377,9 @@ cdp,impersonated,camoufox` (a long Rust build, once), as the `crw` workflow
 Bilatu fetches what a person's browser could fetch, at a person's pace. Respect the terms of the
 sites you read. Bilatu doesn't log in for you, and it doesn't get around paywalls. Some backends,
 trawl in particular, can pass browser challenges; whether you enable them is your decision, and
-so is the responsibility for how you use them.
+so is the responsibility for how you use them. The lane search reads DuckDuckGo's and Yahoo's
+public results pages only when the metasearch backends find nothing, paced like any other site;
+`lane_search = []` turns it off if their terms don't suit your use.
 
 ## How it's made
 

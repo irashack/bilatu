@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -16,6 +17,8 @@ from starlette.responses import JSONResponse, Response
 from . import __version__
 from .backends import Camofox, Crw, Degoog, SearXNG
 from .config import Config
+from .engines import LaneSearch, SearchDegraded
+from .metrics import Metrics
 from .excerpt import excerpt
 from .fetcher import Fetcher
 from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
@@ -39,6 +42,8 @@ class State:
         self.fetcher = Fetcher(cfg, self.client)
         self.search_cache = TTLCache(cfg.cache_entries)
         self.tokens = _load_tokens(cfg.tokens_file)
+        self.metrics = Metrics()
+        self.last_search: dict = {}
         from .rerank import Reranker
         self.reranker = Reranker(cfg.rerank_model) if cfg.rerank else None
         if self.reranker is not None:
@@ -67,8 +72,7 @@ class State:
         t2 = time.monotonic()
         timing.update(backend=round((t1 - t0) * 1000), rerank=round((t2 - t1) * 1000))
         log.info("search: backend %d ms (%d results), rerank %d ms", timing["backend"], len(rows), timing["rerank"])
-        if rows:                     # an empty answer (a backend with no engines yet) is not kept
-            self.search_cache.put(key, rows, self.cfg.search_cache_ttl)
+        self.search_cache.put(key, rows, self.cfg.search_cache_ttl)   # never empty: that raises
         return rows
 
     def authorized(self, token: str) -> str | None:
@@ -81,24 +85,44 @@ class State:
         return None
 
     async def search_backends(self, query: str, kind: str) -> list[dict]:
-        """Degoog's native API, then SearXNG's JSON API, in that order: the first that answers
-        with results wins. Raises only when none answers."""
-        backends = [b for b in ((self.cfg.degoog and Degoog(self.cfg.degoog, self.client)),
-                                (self.cfg.searxng and SearXNG(self.cfg.searxng, self.client))) if b]
+        """Degoog's native API, then SearXNG's JSON API, then the lane search (engines' own results
+        pages read through the lanes), in that order: the first that answers with results wins.
+        When none does, raises SearchDegraded: an all-empty answer is a failure, not "no matches"."""
+        backends = [(name, b) for name, b in (
+            ("degoog", self.cfg.degoog and Degoog(self.cfg.degoog, self.client)),
+            ("searxng", self.cfg.searxng and SearXNG(self.cfg.searxng, self.client)),
+            ("lanes", self.cfg.lane_search and LaneSearch(self.fetcher, self.cfg.lane_search,
+                                                          self.cfg.lane_search_timeout))) if b]
         if not backends:
-            raise RuntimeError("search is not configured (degoog or searxng)")
-        failure: Exception | None = None
-        for backend in backends:
+            raise RuntimeError("search is not configured (degoog, searxng or lane_search)")
+        outcomes: list[tuple[str, str]] = []
+        for i, (name, backend) in enumerate(backends):
             try:
                 rows = await backend.search(query, kind)
             except (httpx.HTTPError, ValueError) as exc:
-                log.warning("%s search failed: %s", type(backend).__name__, type(exc).__name__)
-                failure = exc
+                log.warning("%s search failed: %s", name, type(exc).__name__)
+                self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result="failed")
+                outcomes.append((name, f"failed ({type(exc).__name__})"))
                 continue
-            if rows or backend is backends[-1]:
+            self.metrics.inc("bilatu_search_backend_answers_total", backend=name,
+                             result="results" if rows else "empty")
+            if rows:
+                if outcomes:
+                    log.warning("search: %s answered after %s", name,
+                                ", ".join(f"{n} {r}" for n, r in outcomes))
+                self._search_outcome("ok" if i == 0 else "fallback")
                 return rows
-        assert failure is not None
-        raise failure
+            outcomes.append((name, "empty"))
+        log.warning("search degraded: %s", ", ".join(f"{n} {r}" for n, r in outcomes))
+        self._search_outcome("degraded")
+        raise SearchDegraded(outcomes)
+
+    def _search_outcome(self, outcome: str) -> None:
+        import time
+        self.metrics.inc("bilatu_searches_total", outcome=outcome)
+        self.metrics.now("bilatu_search_last_degraded_timestamp_seconds" if outcome == "degraded"
+                         else "bilatu_search_last_ok_timestamp_seconds")
+        self.last_search = {"outcome": outcome, "at": round(time.time())}
 
     async def site_map(self, url: str, want: int, timeout: float) -> list[str]:
         """Up to `want` links of the site at `url`. crw's map first, asked for no more than
@@ -157,10 +181,16 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     mcp = MCPServer(name="bilatu", version=__version__, instructions=INSTRUCTIONS)
 
     async def do_search(query: str, limit: int, fresh: bool = False) -> list[dict]:
-        return await state.search(query, limit, fresh=fresh)
+        try:
+            return await state.search(query, limit, fresh=fresh)
+        except SearchDegraded as exc:
+            # A ToolError's text reaches the agent; any other exception's does not.
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool(description="Search the web. Returns up to `limit` results (title, url, snippet, engines). "
-                          "`fresh` skips the cache.")
+                          "`fresh` skips the cache. Fails with \"search degraded\" when every search "
+                          "backend failed or found nothing: try again later or rephrase, do not take it "
+                          "as proof that nothing exists.")
     async def search(query: str, limit: int = 8, fresh: bool = False) -> list[dict]:
         return await do_search(query, limit, fresh)
 
@@ -270,7 +300,11 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         missing = ocr.available()
         ocr_state = "off" if not cfg.ocr or not cfg.camofox else (f"missing: {missing}" if missing else "on")
         return JSONResponse({"ok": True, "version": __version__, "lanes": [lane.name for lane in cfg.lanes],
-                             "rerank": rerank, "ocr": ocr_state})
+                             "rerank": rerank, "ocr": ocr_state, "search": state.last_search or None})
+
+    @mcp.custom_route("/metrics", methods=["GET"])
+    async def metrics(request: Request) -> Response:
+        return Response(state.metrics.render(), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @mcp.custom_route("/v1/search", methods=["GET"])
     async def rest_search(request: Request) -> Response:
@@ -279,7 +313,11 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             return JSONResponse({"error": "q is required"}, status_code=400)
         limit = int(request.query_params.get("limit", "8"))
         timing: dict = {}
-        rows = await state.search(q, limit, timing=timing, fresh=request.query_params.get("fresh") == "1")
+        try:
+            rows = await state.search(q, limit, timing=timing, fresh=request.query_params.get("fresh") == "1")
+        except SearchDegraded as exc:
+            return JSONResponse({"query": q, "error": str(exc), "degraded": True}, status_code=503,
+                                headers={"Retry-After": "60"})
         # Server-Timing: where a slow search spent its time (the backend or the reranker).
         header = ", ".join(f"{k};dur={v}" if k != "cache" else "cache" for k, v in timing.items())
         return JSONResponse({"query": q, "results": rows}, headers={"Server-Timing": header} if header else None)
@@ -348,7 +386,13 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             page = max(1, int(request.query_params.get("pageno", "1")))
         except ValueError:
             page = 1
-        rows = await state.search(q, 30, kind) if page == 1 else []
+        try:
+            rows = await state.search(q, 30, kind) if page == 1 else []
+        except SearchDegraded as exc:
+            return JSONResponse({"query": q, "error": str(exc), "number_of_results": 0, "results": [],
+                                 "answers": [], "corrections": [], "infoboxes": [], "suggestions": [],
+                                 "unresponsive_engines": [[n, r] for n, r in exc.outcomes]},
+                                status_code=503, headers={"Retry-After": "60"})
         results = [{"url": r["url"], "title": r["title"], "content": r["snippet"],
                     "engine": (r["engines"] or ["bilatu"])[0], "engines": r["engines"] or ["bilatu"],
                     "score": r.get("score", round(1.0 - i / (len(rows) + 1), 4)),
@@ -385,7 +429,8 @@ def token_from(header: str) -> str:
 class TokenAuth:
     """Bearer token, or HTTP Basic with the token as the password (feed readers send Basic)."""
 
-    OPEN = ("/healthz",)
+    # /metrics holds counts and times only, no queries or URLs.
+    OPEN = ("/healthz", "/metrics")
     # Tavily's clients may send the key in the JSON body (`api_key`) instead of a header, so these
     # routes check the token themselves (tavily.py, and GET /search for SearXNG's shape) and
     # answer 401 in their own shapes.

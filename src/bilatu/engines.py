@@ -1,0 +1,162 @@
+"""The lane search: Bilatu reads search engines' own HTML results pages through its fetch lanes and
+parses them. It needs no API key and no search service of its own, and it leaves through the lanes'
+exits, so it still answers when the metasearch backend (Degoog, SearXNG) or its exit is down."""
+from __future__ import annotations
+
+import asyncio
+import html as htmllib
+import logging
+import re
+from typing import TYPE_CHECKING
+
+import httpx
+from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
+
+if TYPE_CHECKING:
+    from .fetcher import Fetcher
+
+log = logging.getLogger("bilatu")
+
+_ELEMENT = re.compile(r"<(a|p)\b([^>]*)>(.*?)</\1\s*>", re.I | re.S)
+_TAG = re.compile(r"<[^>]+>")
+
+
+def _attr(attrs: str, name: str) -> str:
+    m = re.search(rf"""\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", attrs, re.I)
+    return htmllib.unescape(next((g for g in m.groups() if g is not None), "")) if m else ""
+
+
+def _classes(attrs: str) -> set[str]:
+    return set(_attr(attrs, "class").split())
+
+
+def _text(fragment: str) -> str:
+    return re.sub(r"\s+", " ", htmllib.unescape(_TAG.sub(" ", fragment))).strip()
+
+
+def _public(url: str, own: tuple[str, ...]) -> bool:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme in ("http", "https") and bool(host) and not any(
+        host == d or host.endswith("." + d) for d in own)
+
+
+def _ddg_target(href: str) -> str:
+    """DuckDuckGo wraps each result as //duckduckgo.com/l/?uddg=<the address>."""
+    if href.startswith("//"):
+        href = "https:" + href
+    parts = urlsplit(href)
+    if (parts.hostname or "").endswith("duckduckgo.com") and parts.path == "/l/":
+        return (parse_qs(parts.query).get("uddg") or [""])[0]
+    return href
+
+
+def parse_duckduckgo(page: str) -> list[dict]:
+    """html.duckduckgo.com/html/: each result's title link has class result__a and its snippet
+    class result__snippet; ads point at duckduckgo.com/y.js and are dropped."""
+    rows: list[dict] = []
+    for m in _ELEMENT.finditer(page):
+        classes = _classes(m.group(2))
+        if "result__a" in classes:
+            url = _ddg_target(_attr(m.group(2), "href"))
+            rows.append({"title": _text(m.group(3)), "url": url, "snippet": "", "engines": ["duckduckgo"]})
+        elif "result__snippet" in classes and rows and not rows[-1]["snippet"]:
+            rows[-1]["snippet"] = _text(m.group(3))
+    return [r for r in rows if r["title"] and _public(r["url"], ("duckduckgo.com",))]
+
+
+def _yahoo_target(href: str) -> str:
+    """Yahoo may wrap a result as r.search.yahoo.com/.../RU=<the address, escaped>/RK=..."""
+    m = re.search(r"/RU=([^/]+)/R[KS]=", href)
+    return unquote(m.group(1)) if m and "yahoo.com" in (urlsplit(href).hostname or "") else href
+
+
+_YAHOO_RESULT = re.compile(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\balgo\b[^"']*["'][^>]*>""", re.I)
+
+
+def parse_yahoo(page: str) -> list[dict]:
+    """search.yahoo.com/search: each organic result is a div with class algo; in it, the title
+    link (an aria-label, or the text of its h3), and the snippet in a div with class compText.
+    Ads live in other blocks and point at Yahoo or Bing click URLs."""
+    rows: list[dict] = []
+    starts = [m.start() for m in _YAHOO_RESULT.finditer(page)] + [len(page)]
+    for a, b in zip(starts, starts[1:]):
+        block = page[a:b]
+        link = re.search(r"<a\b([^>]*\bhref\s*=[^>]*)>(.*?)</a\s*>", block, re.I | re.S)
+        if not link:
+            continue
+        url = _yahoo_target(_attr(link.group(1), "href"))
+        h3 = re.search(r"<h3\b[^>]*>(.*?)</h3\s*>", block, re.I | re.S)
+        title = _attr(link.group(1), "aria-label") or (_text(h3.group(1)) if h3 else _text(link.group(2)))
+        snip = re.search(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\bcompText\b[^>]*>(.*?)</div\s*>""", block, re.I | re.S)
+        rows.append({"title": title, "url": url, "snippet": _text(snip.group(1)) if snip else "",
+                     "engines": ["yahoo"]})
+    return [r for r in rows if r["title"] and _public(r["url"], ("yahoo.com", "bing.com", "yahoo.net"))]
+
+
+ENGINES = {
+    "duckduckgo": ("https://html.duckduckgo.com/html/?q={q}", parse_duckduckgo),
+    "yahoo": ("https://search.yahoo.com/search?p={q}", parse_yahoo),
+}
+
+
+def _key(url: str) -> str:
+    return url.rstrip("/").removeprefix("https://").removeprefix("http://").removeprefix("www.")
+
+
+def merge(lists: list[list[dict]]) -> list[dict]:
+    """Interleave the engines' results, best first; a page two engines found is one result
+    naming both."""
+    out: list[dict] = []
+    seen: dict[str, dict] = {}
+    for i in range(max((len(rows) for rows in lists), default=0)):
+        for rows in lists:
+            if i >= len(rows):
+                continue
+            row, key = rows[i], _key(rows[i]["url"])
+            if key in seen:
+                seen[key]["engines"] += [e for e in row["engines"] if e not in seen[key]["engines"]]
+                seen[key]["snippet"] = seen[key]["snippet"] or row["snippet"]
+                continue
+            seen[key] = dict(row, engines=list(row["engines"]))
+            out.append(seen[key])
+    return out
+
+
+class LaneSearch:
+    """A search backend: the configured engines' results pages, read through the fetch lanes in
+    parallel and merged. Web search only: other kinds answer with nothing."""
+
+    def __init__(self, fetcher: Fetcher, engines: tuple[str, ...] | list[str], timeout: float):
+        self.fetcher, self.engines, self.timeout = fetcher, list(engines), timeout
+
+    async def _engine(self, name: str, query: str) -> list[dict]:
+        template, parse = ENGINES[name]
+        try:
+            page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True),
+                                          self.timeout)
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+            log.info("lane search %s failed: %s", name, type(exc).__name__)
+            return []
+        if not page.ok:
+            log.info("lane search %s: no lane got its results page", name)
+            return []
+        rows = parse(page.raw or page.markdown)
+        if not rows:
+            log.info("lane search %s: a results page with no results (%d chars)", name, len(page.raw))
+        return rows
+
+    async def search(self, query: str, kind: str = "web") -> list[dict]:
+        if kind != "web" or not self.engines:
+            return []
+        return merge(list(await asyncio.gather(*(self._engine(name, query) for name in self.engines))))
+
+
+class SearchDegraded(RuntimeError):
+    """Every search backend failed or came back empty. An empty answer is not taken as "nothing
+    matches": callers see an error, not a success with no results."""
+
+    def __init__(self, outcomes: list[tuple[str, str]]):
+        self.outcomes = outcomes
+        detail = "; ".join(f"{name}: {result}" for name, result in outcomes)
+        super().__init__(f"search degraded: every search backend failed or came back empty ({detail})")

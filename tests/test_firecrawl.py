@@ -203,7 +203,10 @@ def test_errors_do_not_quote_backends(tmp_path, monkeypatch):
     routes[("degoog", "/api/search")] = degoog_broken
     with TestClient(_app(tmp_path, monkeypatch, routes, searxng=None)) as c:
         r = c.post("/v1/search", json={"query": "hedgehog"}, headers=auth)
-        assert r.status_code == 502 and r.json() == {"success": False, "error": "a backend failed"}
+        # Every backend down is degraded: a 503 naming the backends' kinds, never their addresses.
+        assert r.status_code == 503 and r.json()["success"] is False
+        assert r.json()["error"].startswith("search degraded") and "degoog: failed (ConnectError)" in r.json()["error"]
+        assert "internal" not in r.text and "hunter2" not in r.text
     with TestClient(_app(tmp_path, monkeypatch, routes, degoog=None, searxng=None)) as c:
         r = c.post("/v2/search", json={"query": "hedgehog"}, headers=auth)
         assert r.status_code == 501 and "degoog" not in r.text.lower()

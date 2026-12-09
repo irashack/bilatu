@@ -23,6 +23,9 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
 - **Search, then read.** Snippets are leads, not sources. Fetch the two or three most promising
   results before answering, and cite the URLs you actually read.
 - **Prefer primary sources:** official docs, the project's repository, the paper, the agency.
+- **When `search` fails with "search degraded"**, every search engine failed or found nothing:
+  it is an outage, not proof that nothing exists. Wait a minute and try again, or rephrase; say so
+  if it keeps failing rather than answering from memory as if you had searched.
 - **When `fetch` says blocked**, every exit and tool was refused, or each returned only an empty
   page, a "turn JavaScript on" shell or a bot challenge (those count as refusals too). Don't retry it. Try the same
   content elsewhere: another outlet, the site's RSS feed or API, an archive copy, or `search` for
