@@ -42,7 +42,7 @@ jobs:
           test "$(docker run --rm --entrypoint printenv "bilatu-ci:$SHA" ORT_DISABLE_TELEMETRY)" = 1
           docker rmi -f "bilatu-ci:$SHA" >/dev/null
 
-  # The lane search's parsers against DuckDuckGo's and Mojeek's real results pages, from this
+  # The lane search's parsers against DuckDuckGo's and Yahoo's real results pages, from this
   # runner's address. Advisory: an engine may refuse a datacenter address, and a markup change
   # there must not stop a merge, but a failure here says to look at engines.py.
   engines-live:

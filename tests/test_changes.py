@@ -1,0 +1,84 @@
+"""Firecrawl's changeTracking scrape format: snapshots per token, tag and URL, git-diff mode."""
+import json
+
+import httpx
+from starlette.testclient import TestClient
+
+from bilatu.changes import Snapshots, git_diff, options_of
+from test_firecrawl import TOKEN, _app
+
+
+def page_route(pages):
+    """crw answering each scrape with the next page in `pages` ((status, markdown))."""
+    seen = []
+
+    def fn(req):
+        status, md = pages[min(len(seen), len(pages) - 1)]
+        seen.append(json.loads(req.content)["url"])
+        return httpx.Response(200, json={"success": True, "data": {
+            "markdown": md, "metadata": {"statusCode": status, "renderedWith": "http"}}})
+    return fn, seen
+
+
+PRICES = "# Pricing\n\n" + "Plans for every team, billed monthly or yearly. " * 3 + "\n\nStarter: $9/mo\nPro: $29/mo\n"
+
+
+def test_options_of():
+    assert options_of({"formats": ["markdown"]}, 2) is None
+    assert options_of({"formats": ["markdown", {"type": "changeTracking", "modes": ["git-diff"], "tag": "w"}]}, 2) == \
+        {"modes": ["git-diff"], "tag": "w"}
+    assert options_of({"formats": ["markdown", "changeTracking"],
+                       "changeTrackingOptions": {"modes": ["git-diff", "json"]}}, 1) == \
+        {"modes": ["git-diff", "json"], "tag": None}
+
+
+def test_git_diff_shape():
+    d = git_diff("# Pricing\nStarter: $9/mo\nPro: $29/mo", "# Pricing\nStarter: $12/mo\nPro: $39/mo")
+    assert d["text"] == "@@ -1,3 +1,3 @@\n # Pricing\n-Starter: $9/mo\n-Pro: $29/mo\n+Starter: $12/mo\n+Pro: $39/mo"
+    changes = d["json"]["files"][0]["chunks"][0]["changes"]
+    assert changes[0] == {"type": "normal", "ln1": 1, "ln2": 1, "content": "# Pricing"}
+    assert changes[1] == {"type": "del", "ln": 2, "content": "Starter: $9/mo"}
+    assert changes[3] == {"type": "add", "ln": 2, "content": "Starter: $12/mo"}
+
+
+def test_snapshots_survive_a_restart(tmp_path):
+    opts = {"modes": [], "tag": None}
+    assert Snapshots(str(tmp_path), 1000).track("t", "https://a.example/", "one", 200, opts)["changeStatus"] == "new"
+    again = Snapshots(str(tmp_path), 1000).track("t", "https://a.example/", "one  \n", 200, opts)
+    assert again["changeStatus"] == "same" and again["previousScrapeAt"]
+    assert Snapshots(str(tmp_path), 1000).track("t", "https://a.example/", "one", 404, opts)["changeStatus"] == "removed"
+    assert Snapshots(str(tmp_path), 1000).track("t", "https://a.example/", "one", 404, opts)["changeStatus"] == "same"
+    assert Snapshots(str(tmp_path), 1000).track("t", "https://a.example/", "back", 200, opts)["changeStatus"] == "changed"
+
+
+def test_scrape_tracks_changes(tmp_path, monkeypatch):
+    route, seen = page_route([(200, PRICES), (200, PRICES), (200, PRICES.replace("$9", "$12"))])
+    routes = {("pia-crw", "/v1/scrape"): route}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    other = {"Authorization": "Bearer fc-other-456"}
+    body = {"url": "https://shop.example/pricing",
+            "formats": ["markdown", {"type": "changeTracking", "modes": ["git-diff"]}]}
+    app = _app(tmp_path, monkeypatch, routes, tokens=f"hermes:{TOKEN}\nother:fc-other-456\n",
+               state_file=str(tmp_path / "state.json"))
+    with TestClient(app) as c:
+        first = c.post("/v2/scrape", json=body, headers=auth).json()
+        assert first["success"] and first["data"]["changeTracking"] == {
+            "previousScrapeAt": None, "changeStatus": "new", "visibility": "visible"}
+        assert "warning" not in first
+        second = c.post("/v2/scrape", json=body, headers=auth).json()["data"]["changeTracking"]
+        assert second["changeStatus"] == "same" and second["previousScrapeAt"] and "diff" not in second
+        third = c.post("/v2/scrape", json=body, headers=auth).json()["data"]["changeTracking"]
+        assert third["changeStatus"] == "changed"
+        assert "-Starter: $9/mo" in third["diff"]["text"] and "+Starter: $12/mo" in third["diff"]["text"]
+        # Each scrape read the page fresh, not from the cache.
+        assert len(seen) == 3
+        # Another token has its own history; so does a tag.
+        assert c.post("/v2/scrape", json=body, headers=other).json()["data"]["changeTracking"]["changeStatus"] == "new"
+        tagged = dict(body, formats=["markdown", {"type": "changeTracking", "tag": "daily"}])
+        assert c.post("/v2/scrape", json=tagged, headers=auth).json()["data"]["changeTracking"]["changeStatus"] == "new"
+        # v1: the format name and changeTrackingOptions; json mode needs a model and is left out.
+        v1 = c.post("/v1/scrape", json={"url": "https://shop.example/pricing", "formats": ["changeTracking"],
+                                        "changeTrackingOptions": {"modes": ["json"]}}, headers=auth).json()
+        assert v1["data"]["changeTracking"]["changeStatus"] == "same" and "markdown" in v1["data"]
+        assert "changeTracking mode json" in v1["warning"]
+    assert len(list((tmp_path / "changes").glob("*.json"))) == 3

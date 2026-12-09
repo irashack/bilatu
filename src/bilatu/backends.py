@@ -16,7 +16,8 @@ BLOCK_WORDS = re.compile(
     r"checking your browser|performing security verification|blocked by network security|"
     r"vercel security checkpoint|ddos-guard|making sure you(?:'|\u2019)re not a bot|"
     r"please enable js and disable any ad ?blocker|incapsula incident id|why have i been blocked|"
-    r"press (?:and|&) hold|checking if the site connection is secure|one more step",
+    r"press (?:and|&) hold|checking if the site connection is secure|one more step|"
+    r"verification required|i(?:'|’)m not a robot|protected by altcha",
     re.I,
 )
 # Markup only a challenge or interstitial carries. Ordinary pages behind the same walls load some
@@ -25,7 +26,8 @@ BLOCK_WORDS = re.compile(
 CHALLENGE_MARKUP = re.compile(
     r"_cf_chl_opt|cf-chl-|cf_chl_|/cdn-cgi/challenge-platform/h/|captcha-delivery\.com|"
     r"px-captcha|_Incapsula_Resource|awswaf|aws-waf-token|sgcaptcha|ddos-guard\.net|"
-    r"id=\"anubis_|within\.website/x/cmd/anubis|vercel-challenge|kpsdk|geo\.captcha-delivery",
+    r"id=\"anubis_|within\.website/x/cmd/anubis|vercel-challenge|kpsdk|geo\.captcha-delivery|"
+    r"<altcha-widget|altcha\.org",
     re.I,
 )
 # A page that is only a "turn JavaScript on" notice: the content never rendered.

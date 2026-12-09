@@ -10,11 +10,11 @@ import pytest
 from starlette.testclient import TestClient
 
 from bilatu import config, server
-from bilatu.engines import SearchDegraded, merge, parse_duckduckgo, parse_mojeek
+from bilatu.engines import SearchDegraded, merge, parse_duckduckgo, parse_yahoo
 from test_bilatu import cfg, make_client, transport
 
 FIX = Path(__file__).parent / "fixtures" / "engines"
-DDG, MOJEEK = (FIX / "duckduckgo.html").read_text(), (FIX / "mojeek.html").read_text()
+DDG, YAHOO = (FIX / "duckduckgo.html").read_text(), (FIX / "yahoo.html").read_text()
 
 
 def test_parse_duckduckgo():
@@ -26,23 +26,24 @@ def test_parse_duckduckgo():
          "snippet": "The Linux kernel is a free and open source Unix-like kernel & more.", "engines": ["duckduckgo"]}]
 
 
-def test_parse_mojeek():
-    rows = parse_mojeek(MOJEEK)
-    assert [r["url"] for r in rows] == ["https://www.kernel.org/", "https://docs.kernel.org/"]
-    assert rows[0]["title"] == "The Linux Kernel Archives"
-    assert rows[0]["snippet"] == "This site is operated by the Linux Kernel Organization"
+def test_parse_yahoo():
+    rows = parse_yahoo(YAHOO)
+    assert rows == [
+        {"title": "The Linux Kernel Archives", "url": "https://www.kernel.org/",
+         "snippet": "This site is operated by the Linux Kernel Organization, Inc.", "engines": ["yahoo"]},
+        {"title": "Linux kernel - Wikipedia", "url": "https://en.wikipedia.org/wiki/Linux_kernel",
+         "snippet": "The Linux kernel is a free and open-source Unix-like kernel.", "engines": ["yahoo"]}]
 
 
 def test_no_results_pages_parse_to_nothing():
     assert parse_duckduckgo('<div class="no-results">No results.</div>') == []
-    assert parse_mojeek("<p>No pages found matching:</p>") == []
+    assert parse_yahoo("<p>We did not find results for: linux kernel</p>") == []
 
 
 def test_merge_interleaves_and_joins_engines():
-    out = merge([parse_duckduckgo(DDG), parse_mojeek(MOJEEK)])
-    assert [r["url"] for r in out] == ["https://www.kernel.org/", "https://en.wikipedia.org/wiki/Linux_kernel",
-                                       "https://docs.kernel.org/"]
-    assert out[0]["engines"] == ["duckduckgo", "mojeek"]
+    out = merge([parse_duckduckgo(DDG), parse_yahoo(YAHOO)[1:]])
+    assert [r["url"] for r in out] == ["https://www.kernel.org/", "https://en.wikipedia.org/wiki/Linux_kernel"]
+    assert out[0]["engines"] == ["duckduckgo"] and out[1]["engines"] == ["yahoo", "duckduckgo"]
 
 
 def crw_engines(pages):
@@ -57,7 +58,7 @@ def crw_engines(pages):
     return fn
 
 
-ENGINE_PAGES = {"html.duckduckgo.com": DDG, "www.mojeek.com": MOJEEK}
+ENGINE_PAGES = {"html.duckduckgo.com": DDG, "search.yahoo.com": YAHOO}
 
 
 def state_with(routes, **kw):
@@ -70,9 +71,9 @@ def state_with(routes, **kw):
 def test_lanes_are_the_fallback_when_degoog_is_empty():
     routes = {("degoog", "/api/search"): lambda r: httpx.Response(200, json={"results": []}),
               ("pia-crw", "/v1/scrape"): crw_engines(ENGINE_PAGES)}
-    state = state_with(routes, lane_search=("duckduckgo", "mojeek"))
+    state = state_with(routes, lane_search=("duckduckgo", "yahoo"))
     rows = asyncio.run(state.search("linux kernel", 8))
-    assert rows[0]["url"] == "https://www.kernel.org/" and rows[0]["engines"] == ["duckduckgo", "mojeek"]
+    assert rows[0]["url"] == "https://www.kernel.org/" and rows[0]["engines"] == ["duckduckgo", "yahoo"]
     m = state.metrics
     assert m.get("bilatu_searches_total", outcome="fallback") == 1
     assert m.get("bilatu_search_backend_answers_total", backend="degoog", result="empty") == 1
@@ -82,16 +83,16 @@ def test_lanes_are_the_fallback_when_degoog_is_empty():
 
 def test_one_engine_blocked_the_other_answers():
     routes = {("degoog", "/api/search"): lambda r: httpx.Response(500),
-              ("pia-crw", "/v1/scrape"): crw_engines({"www.mojeek.com": MOJEEK}),
-              ("nord-crw", "/v1/scrape"): crw_engines({"www.mojeek.com": MOJEEK})}
-    state = state_with(routes, lane_search=("duckduckgo", "mojeek"))
+              ("pia-crw", "/v1/scrape"): crw_engines({"search.yahoo.com": YAHOO}),
+              ("nord-crw", "/v1/scrape"): crw_engines({"search.yahoo.com": YAHOO})}
+    state = state_with(routes, lane_search=("duckduckgo", "yahoo"))
     rows = asyncio.run(state.search("linux kernel", 8))
-    assert [r["engines"] for r in rows] == [["mojeek"], ["mojeek"]]
+    assert [r["engines"] for r in rows] == [["yahoo"], ["yahoo"]]
 
 
 def test_lanes_alone_and_news_is_not_theirs():
     routes = {("pia-crw", "/v1/scrape"): crw_engines(ENGINE_PAGES)}
-    state = state_with(routes, degoog=None, lane_search=("mojeek",))
+    state = state_with(routes, degoog=None, lane_search=("yahoo",))
     assert len(asyncio.run(state.search("linux kernel", 8))) == 2
     assert state.metrics.get("bilatu_searches_total", outcome="ok") == 1
     with pytest.raises(SearchDegraded) as exc:
@@ -137,9 +138,9 @@ def test_config_lane_search(tmp_path):
     base = '[[lanes]]\nname = "a"\ncrw = "http://crw"\n'
     path = tmp_path / "b.toml"
     path.write_text(base)
-    assert config.load(path).lane_search == ("duckduckgo", "mojeek")
-    path.write_text('lane_search = ["mojeek"]\n' + base)
-    assert config.load(path).lane_search == ("mojeek",)
+    assert config.load(path).lane_search == ("duckduckgo", "yahoo")
+    path.write_text('lane_search = ["yahoo"]\n' + base)
+    assert config.load(path).lane_search == ("yahoo",)
     path.write_text('lane_search = []\n' + base)
     assert config.load(path).lane_search == ()
     path.write_text('lane_search = ["altavista"]\n' + base)
@@ -148,7 +149,7 @@ def test_config_lane_search(tmp_path):
 
 
 @pytest.mark.skipif(not os.environ.get("BILATU_LIVE_ENGINES"), reason="live engines: CI's engines-live job")
-@pytest.mark.parametrize("name", ["duckduckgo", "mojeek"])
+@pytest.mark.parametrize("name", ["duckduckgo", "yahoo"])
 def test_live_engine_markup(name):
     """The real results pages still parse (fetched directly, as a lane's crw would)."""
     from bilatu.engines import ENGINES
@@ -158,5 +159,7 @@ def test_live_engine_markup(name):
         "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.8"})
     rows = parse(r.text)
     print(name, r.status_code, len(r.text), rows[:3])
-    assert r.status_code == 200 and len(rows) >= 3, r.text[:1500]
+    # On a failure, the markup around the first result, to fix the parser from.
+    first = max(r.text.find("kernel.org"), 0)
+    assert r.status_code == 200 and len(rows) >= 3, r.text[max(0, first - 2500):first + 1500]
     assert any("kernel.org" in row["url"] for row in rows)

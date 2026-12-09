@@ -86,9 +86,9 @@ class Config:
     # fallback when Degoog fails or finds nothing.
     searxng: str | None = None
     # The lane search, tried after degoog and searxng (or alone when neither is set): these
-    # engines' own results pages, read through the lanes and parsed ("duckduckgo", "mojeek").
+    # engines' own results pages, read through the lanes and parsed ("duckduckgo", "yahoo").
     # Free, no API key. Empty: off.
-    lane_search: tuple[str, ...] = ("duckduckgo", "mojeek")
+    lane_search: tuple[str, ...] = ("duckduckgo", "yahoo")
     # Seconds one engine's results page may take, lanes and pacing included.
     lane_search_timeout: float = 25.0
     camofox: str | None = None
@@ -108,6 +108,9 @@ class Config:
     crw_timeout: float = 40.0
     trawl_timeout: float = 45.0
     search_cache_ttl: float = 600.0
+    # Where Firecrawl change tracking keeps each tracked page's last snapshot (empty: a
+    # "changes" directory beside state_file, or memory only without one).
+    changes_dir: str | None = None
     cache_entries: int = 2000
     # Where the per-domain lane memory survives restarts (empty: memory only).
     state_file: str | None = None

@@ -8,7 +8,7 @@ import html as htmllib
 import logging
 import re
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, quote_plus, urlsplit
+from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 if TYPE_CHECKING:
     from .fetcher import Fetcher
@@ -63,23 +63,38 @@ def parse_duckduckgo(page: str) -> list[dict]:
     return [r for r in rows if r["title"] and _public(r["url"], ("duckduckgo.com",))]
 
 
-def parse_mojeek(page: str) -> list[dict]:
-    """www.mojeek.com/search: each result's title link has class title, its snippet is a
-    paragraph with class s."""
+def _yahoo_target(href: str) -> str:
+    """Yahoo may wrap a result as r.search.yahoo.com/.../RU=<the address, escaped>/RK=..."""
+    m = re.search(r"/RU=([^/]+)/R[KS]=", href)
+    return unquote(m.group(1)) if m and "yahoo.com" in (urlsplit(href).hostname or "") else href
+
+
+_YAHOO_RESULT = re.compile(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\balgo\b[^"']*["'][^>]*>""", re.I)
+
+
+def parse_yahoo(page: str) -> list[dict]:
+    """search.yahoo.com/search: each organic result is a div with class algo; in it, the title
+    link (an aria-label, or the text of its h3), and the snippet in a div with class compText.
+    Ads live in other blocks and point at Yahoo or Bing click URLs."""
     rows: list[dict] = []
-    for m in _ELEMENT.finditer(page):
-        tag, classes = m.group(1).lower(), _classes(m.group(2))
-        if tag == "a" and "title" in classes:
-            rows.append({"title": _text(m.group(3)), "url": _attr(m.group(2), "href"), "snippet": "",
-                         "engines": ["mojeek"]})
-        elif tag == "p" and "s" in classes and rows and not rows[-1]["snippet"]:
-            rows[-1]["snippet"] = _text(m.group(3))
-    return [r for r in rows if r["title"] and _public(r["url"], ("mojeek.com",))]
+    starts = [m.start() for m in _YAHOO_RESULT.finditer(page)] + [len(page)]
+    for a, b in zip(starts, starts[1:]):
+        block = page[a:b]
+        link = re.search(r"<a\b([^>]*\bhref\s*=[^>]*)>(.*?)</a\s*>", block, re.I | re.S)
+        if not link:
+            continue
+        url = _yahoo_target(_attr(link.group(1), "href"))
+        h3 = re.search(r"<h3\b[^>]*>(.*?)</h3\s*>", block, re.I | re.S)
+        title = _attr(link.group(1), "aria-label") or (_text(h3.group(1)) if h3 else _text(link.group(2)))
+        snip = re.search(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\bcompText\b[^>]*>(.*?)</div\s*>""", block, re.I | re.S)
+        rows.append({"title": title, "url": url, "snippet": _text(snip.group(1)) if snip else "",
+                     "engines": ["yahoo"]})
+    return [r for r in rows if r["title"] and _public(r["url"], ("yahoo.com", "bing.com", "yahoo.net"))]
 
 
 ENGINES = {
     "duckduckgo": ("https://html.duckduckgo.com/html/?q={q}", parse_duckduckgo),
-    "mojeek": ("https://www.mojeek.com/search?q={q}", parse_mojeek),
+    "yahoo": ("https://search.yahoo.com/search?p={q}", parse_yahoo),
 }
 
 
