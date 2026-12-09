@@ -159,6 +159,9 @@ def test_live_engine_markup(name):
         "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.8"})
     rows = parse(r.text)
     print(name, r.status_code, len(r.text), rows[:3])
+    from bilatu.backends import looks_blocked
+    if r.status_code != 200 or looks_blocked(r.status_code, r.text):
+        pytest.skip(f"{name} refused this address ({r.status_code}): a datacenter block, not markup")
     # On a failure, the markup around the first result, to fix the parser from.
     first = max(r.text.find("kernel.org"), 0)
     assert r.status_code == 200 and len(rows) >= 3, r.text[max(0, first - 2500):first + 1500]
