@@ -161,7 +161,7 @@ class State:
 
 def browser_user(ctx: Context | None) -> str | None:
     """The camofox user id for the token behind this MCP call: camofox keeps one browser context
-    (cookies, storage, sign-ins) per user id, so each token gets its own (penates#95). Without
+    (cookies, storage, sign-ins) per user id, so each token gets its own. Without
     tokens there is no one to tell apart, and the browse tools share Camofox.USER."""
     try:
         request = ctx.request_context.request
@@ -382,7 +382,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         from .backends import sniff_type
         body = page.raw or page.markdown
         # The site's own bytes under Bilatu's origin: never sniffed, and sandboxed if a browser
-        # renders them, so a page's script cannot act with a reader's credentials (penates#95).
+        # renders them, so a page's script cannot act with a reader's credentials.
         return Response(body, media_type=sniff_type(body, page.content_type),
                         headers={"X-Bilatu-Via": page.via, "Cache-Control": "max-age=300",
                                  "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})

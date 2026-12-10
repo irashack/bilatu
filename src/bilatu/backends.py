@@ -146,7 +146,7 @@ def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
 HTMLISH = re.compile(r"(?i)<!doctype html|<html\b|<body\b|<head\b")
 
 
-# Page bytes come from any site, so every scan here stays linear in the page's length (penates#95):
+# Page bytes come from any site, so every scan here stays linear in the page's length:
 # a tag's body stops at the next "<" as well as at ">", and a closing tag is found with str.find,
 # never with a lazy `.*?` that rescans the rest of the page from every unclosed opening tag.
 DROPPED = re.compile(r"<(script|style|noscript|svg|template|head)\b[^<>]*>", re.I)

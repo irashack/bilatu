@@ -300,7 +300,7 @@ def test_scrape_excerpt(app, version, key):
 
 def test_crawl_path_patterns_cannot_stall_the_server(tmp_path, monkeypatch):
     """includePaths run in the crawl's background task on the event loop: a backtracking pattern
-    must not freeze it (penates#95)."""
+    must not freeze it."""
     from starlette.testclient import TestClient
     long = "words of a docs page " * 20
 
@@ -323,7 +323,7 @@ def test_crawl_path_patterns_cannot_stall_the_server(tmp_path, monkeypatch):
 
 def test_hostile_html_metadata_is_fast():
     """Page bytes come from any site: the metadata scans must stay linear on markup that never
-    closes a tag (penates#95)."""
+    closes a tag."""
     from bilatu.backends import html_text
     from bilatu.firecrawl import _meta, links_of, title_of
     for raw in ("<title" * 40000, "<meta" * 40000, "<a " * 40000, "<html" * 40000, "<script>" * 40000, "<" * 200000):
