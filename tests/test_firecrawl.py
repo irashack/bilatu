@@ -296,3 +296,42 @@ def test_scrape_excerpt(app, version, key):
         doc = response.json()["data"]
         assert doc["excerpt"]["mode"] == "query" and len(doc["markdown"]) <= 200
         assert doc["metadata"]["title"] == "Hedgehogs"
+
+
+def test_crawl_path_patterns_cannot_stall_the_server(tmp_path, monkeypatch):
+    """includePaths run in the crawl's background task on the event loop: a backtracking pattern
+    must not freeze it (penates#95)."""
+    from starlette.testclient import TestClient
+    long = "words of a docs page " * 20
+
+    def status(req):
+        return httpx.Response(200, json={"status": "completed", "data": [
+            {"metadata": {"sourceURL": "https://docs.example/" + "a" * 34 + "!"}, "markdown": "# A\n\n" + long},
+            {"metadata": {"sourceURL": "https://docs.example/aa"}, "markdown": "# B\n\n" + long}]})
+
+    routes = dict(ROUTES)
+    routes[("pia-crw", "/v1/crawl/job1")] = status
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        started = time.monotonic()
+        job = c.post("/v2/crawl", json={"url": "https://docs.example/", "includePaths": ["(a|aa)+$"]}, headers=auth)
+        assert job.status_code == 200, job.text
+        s = _wait(c, job.json()["id"], auth)
+        assert time.monotonic() - started < 3
+        assert s["status"] == "completed"
+
+
+def test_hostile_html_metadata_is_fast():
+    """Page bytes come from any site: the metadata scans must stay linear on markup that never
+    closes a tag (penates#95)."""
+    from bilatu.backends import html_text
+    from bilatu.firecrawl import _meta, links_of, title_of
+    for raw in ("<title" * 40000, "<meta" * 40000, "<a " * 40000, "<html" * 40000, "<script>" * 40000, "<" * 200000):
+        started = time.monotonic()
+        title_of("", raw), _meta(raw, "description", "og:description"), links_of("", raw, "https://e.example/")
+        html_text(raw)
+        assert time.monotonic() - started < 1, raw[:10]
+    page = ('<head><title>A &amp; B</title><meta property="og:description" content="Spines"></head>'
+            '<header>kept</header><script>x()</script><p>text</p><style>p{}</style>')
+    assert title_of("", page) == "A & B" and _meta(page, "description", "og:description") == "Spines"
+    assert html_text(page).split() == ["kept", "text"]

@@ -146,12 +146,41 @@ def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
 HTMLISH = re.compile(r"(?i)<!doctype html|<html\b|<body\b|<head\b")
 
 
+# Page bytes come from any site, so every scan here stays linear in the page's length (penates#95):
+# a tag's body stops at the next "<" as well as at ">", and a closing tag is found with str.find,
+# never with a lazy `.*?` that rescans the rest of the page from every unclosed opening tag.
+DROPPED = re.compile(r"<(script|style|noscript|svg|template|head)\b[^<>]*>", re.I)
+TITLE = re.compile(r"<title\b[^<>]*>", re.I)
+
+
+def _drop_blocks(html: str) -> str:
+    out, pos, low = [], 0, html.lower()
+    while m := DROPPED.search(html, pos):
+        out.append(html[pos:m.start()])
+        end = low.find("</" + m.group(1).lower(), m.end())
+        close = html.find(">", end) if end >= 0 else -1
+        if close < 0:  # never closed: the rest is script, as in a browser
+            pos = len(html)
+            break
+        out.append(" ")
+        pos = close + 1
+    out.append(html[pos:])
+    return "".join(out)
+
+
+def html_title(raw: str) -> str:
+    """The first <title>'s text, whitespace folded, or ""."""
+    m = TITLE.search(raw or "")
+    end = raw.lower().find("</title", m.end()) if m else -1
+    return " ".join(html_lib.unescape(raw[m.end():end]).split()) if end >= 0 else ""
+
+
 def html_text(html: str) -> str:
     """Plain text from HTML: scripts and styles dropped, tags stripped."""
     import html as h
-    html = re.sub(r"(?is)<(script|style|noscript|svg|template|head)[^>]*>.*?</\1>", " ", html)
+    html = _drop_blocks(html)
     html = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>", "\n", html)
-    text = h.unescape(re.sub(r"<[^>]+>", " ", html))
+    text = h.unescape(re.sub(r"<[^<>]+>", " ", html))
     text = re.sub(r"[ \t]+", " ", text)
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
@@ -332,8 +361,7 @@ class Trawl:
         status = _int(d.get("statusCode")) or _int(d.get("status")) or r.status_code or 0
         failed = not html or d.get("status") == "error"
         error = _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}")) if failed else ""
-        match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", html, re.I | re.S)
-        title = " ".join(html_lib.unescape(match[1]).split()) if match else ""
+        title = html_title(html)
         page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
                     landed=str(d.get("url") or ""))
         page.blocked = bool(error) or looks_blocked(status, html)
