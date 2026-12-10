@@ -102,9 +102,17 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 - **Manners.** One request at a time per site, with a minimum interval between requests. Pages and
   searches are cached (`fresh` skips the cache). Crawls obey robots.txt. A refusal comes back as a refusal and is never
   retried in a loop.
-- **Safety.** Targets that resolve to private, loopback or link-local addresses are refused. Proxy
-  passwords are read from files and scrubbed from errors. Clients authenticate with tokens.
-- **One interface.** The MCP tools and the REST API share one cache and one set of limits.
+- **Safety.** Targets that resolve to private, loopback or link-local addresses are refused, and
+  so is a page whose redirects or browser navigation end on one. The backends resolve names
+  themselves, so a name that changes its answer between Bilatu's check and the backend's fetch
+  (DNS rebinding) is not caught here: keep the exits' own private addresses unreachable from
+  their lanes. Proxy passwords are read from files and scrubbed from errors. Clients authenticate
+  with tokens; with no `tokens_file`, everything is open, so set one on any address others can
+  reach. Each token gets its own browser context (cookies and sign-ins) for the `browse_*` tools.
+  Callers' path patterns get half a second of matching per request; a pattern that runs out of
+  time matches nothing.
+- **One interface.** The MCP tools and the REST API share one cache and the same backends. MCP
+  answers are clipped to `max_chars`; REST `/v1/fetch` returns the whole page unless asked for less.
 
 ## Quick start
 
@@ -213,7 +221,7 @@ client's base URL to Bilatu (`http://bilatu:8080`, no path) and its API key to a
 |---|---|
 | `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
 | `POST /extract` | Up to 20 `urls` read through the lanes, as `markdown` or `text` (`format`); `include_images`; `query` keeps the most relevant passages. Pages no lane returned are in `failed_results` |
-| `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions), `select_domains` / `exclude_domains`, `allow_external`, `format` |
+| `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format` |
 | `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; when that fails or outlasts `timeout` (30 s; a large site's sitemap can take minutes), the answer is the links on the page itself |
 
 ```python

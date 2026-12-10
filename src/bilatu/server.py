@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 import httpx
-from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
@@ -80,7 +80,8 @@ class State:
         if not self.tokens:
             return "anonymous"
         for known, name in self.tokens.items():
-            if hmac.compare_digest(token, known):
+            # Bytes: compare_digest refuses a str with non-ASCII characters (a 500, not a 401).
+            if hmac.compare_digest(token.encode(), known.encode()):
                 return name
         return None
 
@@ -152,10 +153,22 @@ class State:
             raise RuntimeError("search is not configured (degoog)")
         return Degoog(self.cfg.degoog, self.client)
 
-    def camofox(self) -> Camofox:
+    def camofox(self, user: str | None = None) -> Camofox:
         if not self.cfg.camofox:
             raise RuntimeError("browsing is not configured (camofox)")
-        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key())
+        return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key(), user=user)
+
+
+def browser_user(ctx: Context | None) -> str | None:
+    """The camofox user id for the token behind this MCP call: camofox keeps one browser context
+    (cookies, storage, sign-ins) per user id, so each token gets its own (penates#95). Without
+    tokens there is no one to tell apart, and the browse tools share Camofox.USER."""
+    try:
+        request = ctx.request_context.request
+    except (AttributeError, ValueError):
+        return None
+    token_id = (getattr(request, "scope", None) or {}).get("state", {}).get("bilatu_token_id")
+    return f"{Camofox.USER}-{token_id}" if token_id else None
 
 
 def _load_tokens(path: str | None) -> dict[str, str]:
@@ -248,9 +261,9 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
 
     @mcp.tool(description="Open a page in a real browser. Returns a tab id and an accessibility snapshot "
                           "whose element refs (e12) the other browse_ tools take. `session` keeps cookies between tabs.")
-    async def browse_open(url: str, session: str = "default") -> dict:
+    async def browse_open(url: str, session: str = "default", ctx: Context | None = None) -> dict:
         url = await check_target(url, cfg.allow_private_targets)
-        cam = state.camofox()
+        cam = state.camofox(browser_user(ctx))
         tab = await cam.open(url, session)
         return {"tab_id": tab, "snapshot": _clip(await guarded_snapshot(cam, tab), cfg.max_chars)}
 
@@ -268,26 +281,27 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     @mcp.tool(description="Act in a browser tab: action is click (ref), type (ref, text), press (key), "
                           "scroll (direction), navigate (url), back, forward or refresh. Returns the new snapshot.")
     async def browse_act(tab_id: str, action: str, ref: str | None = None, text: str | None = None,
-                         key: str | None = None, direction: str | None = None, url: str | None = None) -> dict:
+                         key: str | None = None, direction: str | None = None, url: str | None = None,
+                         ctx: Context | None = None) -> dict:
         if url is not None:
             url = await check_target(url, cfg.allow_private_targets)
-        cam = state.camofox()
+        cam = state.camofox(browser_user(ctx))
         await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
         return {"tab_id": tab_id, "snapshot": _clip(await guarded_snapshot(cam, tab_id), cfg.max_chars)}
 
     @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one.")
-    async def browse_snapshot(tab_id: str, offset: int = 0) -> str:
-        return _clip(await guarded_snapshot(state.camofox(), tab_id, offset), cfg.max_chars)
+    async def browse_snapshot(tab_id: str, offset: int = 0, ctx: Context | None = None) -> str:
+        return _clip(await guarded_snapshot(state.camofox(browser_user(ctx)), tab_id, offset), cfg.max_chars)
 
     @mcp.tool(description="A PNG screenshot of a tab, for pages whose meaning is visual.")
-    async def browse_screenshot(tab_id: str) -> Image:
-        cam = state.camofox()
+    async def browse_screenshot(tab_id: str, ctx: Context | None = None) -> Image:
+        cam = state.camofox(browser_user(ctx))
         await guarded_snapshot(cam, tab_id)
         return Image(data=await cam.screenshot(tab_id), format="png")
 
     @mcp.tool(description="Close a browser tab.")
-    async def browse_close(tab_id: str) -> str:
-        await state.camofox().close(tab_id)
+    async def browse_close(tab_id: str, ctx: Context | None = None) -> str:
+        await state.camofox(browser_user(ctx)).close(tab_id)
         return "closed"
 
     # --- REST, for apps --------------------------------------------------------------------
@@ -311,7 +325,10 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         q = request.query_params.get("q", "").strip()
         if not q:
             return JSONResponse({"error": "q is required"}, status_code=400)
-        limit = int(request.query_params.get("limit", "8"))
+        try:
+            limit = int(request.query_params.get("limit", "8"))
+        except ValueError:
+            return JSONResponse({"error": "limit must be an integer"}, status_code=400)
         timing: dict = {}
         try:
             rows = await state.search(q, limit, timing=timing, fresh=request.query_params.get("fresh") == "1")
@@ -364,8 +381,11 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                                 status_code=502)
         from .backends import sniff_type
         body = page.raw or page.markdown
+        # The site's own bytes under Bilatu's origin: never sniffed, and sandboxed if a browser
+        # renders them, so a page's script cannot act with a reader's credentials (penates#95).
         return Response(body, media_type=sniff_type(body, page.content_type),
-                        headers={"X-Bilatu-Via": page.via, "Cache-Control": "max-age=300"})
+                        headers={"X-Bilatu-Via": page.via, "Cache-Control": "max-age=300",
+                                 "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})
 
     @mcp.custom_route("/search", methods=["GET"])
     async def searxng_search(request: Request) -> Response:
@@ -445,7 +465,7 @@ class TokenAuth:
             return await self.app(scope, receive, send)
         header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
         token = token_from(header)
-        if not any(hmac.compare_digest(token, t) for t in self.tokens):
+        if not any(hmac.compare_digest(token.encode(), t.encode()) for t in self.tokens):
             # `success` is for Firecrawl's clients, which read it beside `error`.
             resp = JSONResponse({"success": False, "error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="bilatu"'})

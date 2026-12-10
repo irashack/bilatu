@@ -15,6 +15,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only job token: these jobs only read the repository (penates#95).
+permissions:
+  contents: read
+
 jobs:
   stack:
     runs-on: ubuntu-latest
