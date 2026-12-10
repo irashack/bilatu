@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse, Response
 from .backends import Crw, html_text, judge
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
+from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
 
 MAX_EXTRACT_URLS = 20
 FETCHES_AT_ONCE = 4
@@ -278,18 +279,21 @@ class Tavily:
     # --- POST /crawl and /map --------------------------------------------------------------
 
     def _keep(self, body: dict, base: str):
-        select = [re.compile(p) for p in _list(body, "select_paths")]
-        skip = [re.compile(p) for p in _list(body, "exclude_paths")]
+        lists = {key: _list(body, key) for key in ("select_paths", "exclude_paths")}
+        for key, values in lists.items():
+            if len(values) > MAX_PATTERNS or any(len(v) > MAX_PATTERN_CHARS for v in values):
+                raise TavilyError(400, f"{key} takes at most {MAX_PATTERNS} patterns of {MAX_PATTERN_CHARS} characters")
+        try:
+            paths = PathFilter(lists["select_paths"], lists["exclude_paths"])
+        except PatternError as exc:
+            raise TavilyError(400, f"a path pattern is not a regular expression: {exc}")
         domains = _list(body, "select_domains")
         no_domains = _list(body, "exclude_domains")
         external = bool(body.get("allow_external", True))
         base_site = site_of(base)
 
         def keep(url: str) -> bool:
-            path = urlsplit(url).path or "/"
-            if select and not any(p.search(path) for p in select):
-                return False
-            if any(p.search(path) for p in skip):
+            if not paths.keep(urlsplit(url).path or "/"):
                 return False
             if domains and not _host_matches(url, domains):
                 return False
@@ -311,15 +315,10 @@ class Tavily:
     async def crawl(self, body: dict) -> dict:
         started = time.monotonic()
         url, crw = await self._start(body)
-        try:
-            for p in _list(body, "select_paths") + _list(body, "exclude_paths"):
-                re.compile(p)
-        except re.error as exc:
-            raise TavilyError(400, f"a path pattern is not a regular expression: {exc}")
+        keep = self._keep(body, url)
         limit = _int(body, "limit", 50, 1, 50)
         depth = _int(body, "max_depth", 1, 0, 3)
         fmt = "text" if body.get("format") == "text" else "markdown"
-        keep = self._keep(body, url)
         pages = await crw.crawl(url, limit, depth)
         results = []
         for p in pages:

@@ -141,6 +141,18 @@ def test_rest_raw_auth_and_type(tmp_path, monkeypatch):
         assert r.headers["content-type"].startswith("application/rss+xml") and r.headers["x-bilatu-via"] == "pia/crw/http"
         r = client.get("/v1/fetch", params={"url": "https://example.org/a"}, headers={"Authorization": "Bearer tok-123"})
         assert r.json()["ok"] and r.json()["markdown"].startswith("# Hello")
+        # The site's bytes are served from Bilatu's origin: never sniffed, sandboxed (penates#95).
+        r = client.get("/v1/raw", params={"url": "https://example.org/feed"}, headers={"Authorization": "Bearer tok-123"})
+        assert r.headers["x-content-type-options"] == "nosniff" and r.headers["content-security-policy"] == "sandbox"
+
+
+def test_bad_tokens_and_params_are_4xx_not_500(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, {}) as client:
+        for header in (b"Bearer \xe9t\xe9", b"Basic " + base64.b64encode("x:\xe9".encode())):
+            assert client.get("/v1/search", params={"q": "x"}, headers={"Authorization": header}).status_code == 401
+            assert client.get("/search", params={"q": "x"}, headers={"Authorization": header}).status_code == 401
+        r = client.get("/v1/search", params={"q": "x", "limit": "x"}, headers={"Authorization": "Bearer tok-123"})
+        assert r.status_code == 400
 
 
 def test_rest_search(tmp_path, monkeypatch):
@@ -454,3 +466,30 @@ def test_altcha_captcha_is_a_refusal():
           "Protected by [ALTCHA](https://altcha.org/)\n\nWaiting for verification.")
     assert judge(200, md) != ""
     assert looks_blocked(200, md)
+
+
+def test_browse_contexts_are_per_token(tmp_path, monkeypatch):
+    """camofox keeps cookies and sign-ins per user id: two tokens must never share one (penates#95)."""
+    from starlette.testclient import TestClient
+    users = []
+
+    def tabs(r):
+        users.append(json.loads(r.content)["userId"])
+        return httpx.Response(200, json={"tabId": "t1"})
+    routes = {("camofox", "/tabs"): tabs, ("camofox", "/tabs/t1/wait"): lambda r: httpx.Response(200, json={}),
+              ("camofox", "/tabs/t1/snapshot"): lambda r: httpx.Response(
+                  200, json={"url": "https://93.184.215.14/", "snapshot": "- text: hi"})}
+    tok = tmp_path / "tokens"
+    tok.write_text("a:tok-a-123\nb:tok-b-456\n")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **kw: real(transport=transport(routes, []), **{k: v for k, v in kw.items() if k != "transport"}))
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "browse_open", "arguments": {"url": "https://93.184.215.14/"}}}
+    with TestClient(server.asgi_app(cfg(tokens_file=str(tok), allow_private_targets=False))) as c:
+        for token in ("tok-a-123", "tok-b-456", "tok-a-123"):
+            r = c.post("/mcp", json=call, headers={"Authorization": f"Bearer {token}",
+                                                   "Accept": "application/json, text/event-stream"})
+            assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text
+    assert len(users) == 3 and users[0] == users[2] != users[1]
+    assert all(u.startswith("bilatu-") and "tok-" not in u for u in users)

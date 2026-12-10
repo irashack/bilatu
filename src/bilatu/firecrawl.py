@@ -26,11 +26,12 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import Crw, judge
+from .backends import Crw, html_title, judge
 from .excerpt import excerpt
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
+from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
 
 log = logging.getLogger("bilatu.firecrawl")
 
@@ -44,8 +45,6 @@ CRAWLS_AT_ONCE = 4
 CRAWL_KEEP_SECONDS = 3600
 CRAWLS_KEPT = 100
 # Path filters run Python regular expressions on the event loop: keep them small.
-MAX_PATTERNS = 20
-MAX_PATTERN_CHARS = 200
 MAX_PATH_CHARS = 2048
 
 
@@ -113,25 +112,31 @@ def _timeout_seconds(body: dict, default_ms: int) -> float:
 
 
 def title_of(markdown: str, raw: str) -> str:
-    m = re.search(r"<title[^>]*>(.*?)</title>", raw or "", re.I | re.S)
-    if m and m.group(1).strip():
-        return html_lib.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:300]
+    if title := html_title(raw):
+        return title[:300]
     m = re.search(r"(?m)^#{1,2}\s+(.+?)\s*#*\s*$", markdown or "")
     return m.group(1).strip()[:300] if m else ""
 
 
+META = re.compile(r"<meta\b[^<>]*>", re.I)
+META_CONTENT = re.compile(r"""\scontent\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+
+
 def _meta(raw: str, *names: str) -> str:
+    """A <meta name|property=...>'s content. Each tag's scan stops at the next "<", so hostile
+    markup costs linear time (penates#95)."""
+    tags = META.findall(raw or "")
     for name in names:
-        for pattern in (rf'<meta[^>]+(?:name|property)=["\']{re.escape(name)}["\'][^>]*content=(["\'])(.*?)\1',
-                        rf'<meta[^>]+content=(["\'])(.*?)\1[^>]*(?:name|property)=["\']{re.escape(name)}["\']'):
-            m = re.search(pattern, raw or "", re.I | re.S)
+        named = re.compile(rf"""\s(?:name|property)\s*=\s*["']{re.escape(name)}["']""", re.I)
+        for tag in tags:
+            m = named.search(tag) and META_CONTENT.search(tag)
             if m and m.group(2).strip():
                 return html_lib.unescape(m.group(2)).strip()[:500]
     return ""
 
 
 def links_of(markdown: str, raw: str, base: str) -> list[str]:
-    targets = re.findall(r"""<a\s[^>]*href=["']([^"'#][^"']*)["']""", raw or "", re.I)
+    targets = re.findall(r"""<a\s[^<>]*href=["']([^"'#][^"']*)["']""", raw or "", re.I)
     targets += re.findall(r"(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)", markdown or "")
     seen: dict[str, None] = {}
     for t in targets:
@@ -159,13 +164,17 @@ def _host_matches(url: str, domains: list[str]) -> bool:
     return False
 
 
-def _patterns(body: dict, key: str) -> list[re.Pattern]:
+def _patterns(body: dict, key: str) -> list[str]:
     values = _strings(body, key)
     if len(values) > MAX_PATTERNS or any(len(v) > MAX_PATTERN_CHARS for v in values):
         raise FirecrawlError(400, f"{key} takes at most {MAX_PATTERNS} patterns of {MAX_PATTERN_CHARS} characters")
+    return values
+
+
+def _path_filter(body: dict) -> PathFilter:
     try:
-        return [re.compile(v) for v in values]
-    except re.error as exc:
+        return PathFilter(_patterns(body, "includePaths"), _patterns(body, "excludePaths"))
+    except PatternError as exc:
         raise FirecrawlError(400, f"a path pattern is not a regular expression: {exc}")
 
 
@@ -272,7 +281,7 @@ class Firecrawl:
                 "statusCode": page.status or 200}
         if desc := _meta(raw, "description", "og:description"):
             meta["description"] = desc
-        if lang := (re.search(r"<html[^>]*\slang=[\"']([^\"']+)", raw or "", re.I) or [None, ""])[1]:
+        if lang := (re.search(r"<html\b[^<>]*\slang=[\"']([^\"']+)", raw or "", re.I) or [None, ""])[1]:
             meta["language"] = lang
         if page.content_type:
             meta["contentType"] = page.content_type
@@ -465,8 +474,7 @@ class Firecrawl:
         running = sum(1 for j in self.crawls.values() if j.status == "scraping")
         if running >= CRAWLS_AT_ONCE or len(self.crawls) >= CRAWLS_KEPT:
             raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
-        include_re = _patterns(body, "includePaths")
-        exclude_re = _patterns(body, "excludePaths")
+        paths = _path_filter(body)
         limit = _int(body, "limit", 10, 1, MAX_CRAWL_PAGES)
         depth_key = "maxDiscoveryDepth" if version == 2 and "maxDiscoveryDepth" in body else "maxDepth"
         depth = _int(body, depth_key, 2, 0, MAX_CRAWL_DEPTH)
@@ -481,7 +489,7 @@ class Firecrawl:
         unsupported += [f for f in formats if f in ("html", "rawHtml")]
         lane = self.state.fetcher.crw_lane(site_of(url))
         # crw does not take these filters: they apply to the pages it returns, so ask it for more.
-        filtered = bool(include_re or exclude_re)
+        filtered = bool(paths)
         ask = MAX_CRAWL_PAGES if filtered else limit
         warnings = [f"format {f} is not supported by Bilatu's crawl" for f in unsupported]
         if filtered or external or subdomains:
@@ -491,9 +499,7 @@ class Firecrawl:
 
         def keep(page_url: str) -> bool:
             path = (urlsplit(page_url).path or "/")[:MAX_PATH_CHARS]
-            if include_re and not any(p.search(path) for p in include_re):
-                return False
-            if any(p.search(path) for p in exclude_re):
+            if not paths.keep(path):
                 return False
             return _host_ok(page_url, url, subdomains, external)
 

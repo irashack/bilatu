@@ -167,3 +167,37 @@ def test_map_asks_for_limit_and_falls_back_to_page_links(app):
     finally:
         ROUTES[("pia-crw", "/v1/map")] = crw_map
         ROUTES[("pia-crw", "/v1/scrape")] = crw_ok(md=PAGE)
+
+
+# A path that makes `(a|aa)+$` backtrack for seconds in Python's re (penates#95).
+SLOW_PATH = "/" + "a" * 34 + "!"
+
+
+def test_map_path_patterns_cannot_stall_the_server(app):
+    """A caller's backtracking pattern gets a bounded share of the event loop and matches nothing."""
+    from starlette.testclient import TestClient
+
+    def links(req):
+        return httpx.Response(200, json={"success": True, "links": [f"https://docs.example{SLOW_PATH}",
+                                                                     "https://docs.example/guide/a"]})
+
+    ROUTES[("pia-crw", "/v1/map")] = links
+    try:
+        with TestClient(app) as c:
+            started = time.monotonic()
+            r = c.post("/map", json={"url": "https://docs.example/", "select_paths": ["(a|aa)+$"]},
+                       headers={"Authorization": "Bearer tvly-bilatu-123"})
+            assert time.monotonic() - started < 2
+            assert r.status_code == 200 and r.json()["results"] == []
+    finally:
+        ROUTES[("pia-crw", "/v1/map")] = crw_map
+
+
+def test_map_bad_or_too_many_patterns_are_400s(app):
+    from starlette.testclient import TestClient
+    auth = {"Authorization": "Bearer tvly-bilatu-123"}
+    with TestClient(app) as c:
+        for body in ({"select_paths": ["(unclosed"]}, {"exclude_paths": ["^/a"] * 21},
+                     {"select_paths": ["a" * 201]}):
+            r = c.post("/map", json={"url": "https://docs.example/", **body}, headers=auth)
+            assert r.status_code == 400, (body, r.text)
