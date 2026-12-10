@@ -106,7 +106,7 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   so is a page whose redirects or browser navigation end on one. The backends resolve names
   themselves, so a name that changes its answer between Bilatu's check and the backend's fetch
   (DNS rebinding) is not caught here: keep the exits' own private addresses unreachable from
-  their lanes. Proxy passwords are read from files and scrubbed from errors. Clients authenticate
+  their lanes. Proxy passwords are read from files, and errors drop the URLs and `host:port` of the backends and proxies. Clients authenticate
   with tokens; with no `tokens_file`, everything is open, so set one on any address others can
   reach. Each token gets its own browser context (cookies and sign-ins) for the `browse_*` tools.
   Callers' path patterns get half a second of matching per request; a pattern that runs out of
@@ -245,7 +245,7 @@ and for tools that take a self-hosted Firecrawl URL). Set the client's API URL t
 | `POST /v1/scrape`, `/v2/scrape` | One page read through the lanes: `formats` `markdown`, `html`, `rawHtml`, `links` (names or v2's `{"type": ...}` objects), `timeout` in milliseconds (up to 110 s), v2's `maxAge: 0` reads it fresh. `metadata` carries `title`, `description`, `language`, `sourceURL`, `url` and `statusCode` |
 | `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`, `timeout` in milliseconds for the whole search; `scrapeOptions.formats` also reads each result. v1 answers with one list (web, then news), v2 with `data.web` and `data.news` |
 | `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains` |
-| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once |
+| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once and at most two per token |
 
 ```python
 from firecrawl import Firecrawl
@@ -267,8 +267,9 @@ counterpart for (`screenshot`, `json`, `summary` and the like) and page
 the last tracked scrape of that URL and answers `changeTracking` with `previousScrapeAt`,
 `changeStatus` (`new`, `same`, `changed`, or `removed` when it now answers 404 or 410) and, in
 `git-diff` mode, `diff.text` and `diff.json` as Firecrawl gives them. History is kept per token
-and `tag`, in `changes_dir` (by default a `changes` directory beside `state_file`), and never
-expires. `visibility` is always `visible`, and `json` mode (a language model's field comparison)
+and `tag`, in `changes_dir` (by default a `changes` directory beside `state_file`): each token
+keeps its 1,000 most recently scraped pages, and a page not scraped for 90 days is forgotten (its
+next scrape is `new`). `visibility` is always `visible`, and `json` mode (a language model's field comparison)
 is left out with a warning. Run the scrape on a schedule (cron, a feed reader, an agent's task)
 to watch a page; Bilatu has no scheduler or webhooks of its own.
 

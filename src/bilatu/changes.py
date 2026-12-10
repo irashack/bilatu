@@ -1,6 +1,8 @@
 """Change tracking, Firecrawl's `changeTracking` scrape format: each tracked scrape keeps the page's
 markdown as a snapshot and compares the next scrape of that URL with it. Snapshots are scoped to
-the token (Firecrawl scopes them to the team) and an optional tag, and don't expire."""
+the token (Firecrawl scopes them to the team) and an optional tag. Each token keeps at most
+SNAPSHOTS_PER_OWNER of them (the least recently scraped go first), and one not scraped for
+SNAPSHOT_MAX_AGE seconds is forgotten."""
 from __future__ import annotations
 
 import difflib
@@ -10,11 +12,14 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 log = logging.getLogger("bilatu")
 GONE = (404, 410)
+SNAPSHOTS_PER_OWNER = 1000
+SNAPSHOT_MAX_AGE = 90 * 86400
 
 
 def options_of(body: dict, version: int) -> dict | None:
@@ -74,22 +79,73 @@ def git_diff(before: str, after: str) -> dict:
 
 
 class Snapshots:
-    """The last tracked markdown per (token, tag, URL): files in `directory`, or memory only."""
+    """The last tracked markdown per (token, tag, URL): files in `directory`, or memory only.
+    `index` keeps, per owner, each snapshot's key and when it was written, to cap and expire them."""
 
-    def __init__(self, directory: str | None, max_chars: int):
+    def __init__(self, directory: str | None, max_chars: int, per_owner: int = SNAPSHOTS_PER_OWNER,
+                 max_age: float = SNAPSHOT_MAX_AGE):
         self.dir = Path(directory) if directory else None
         self.max_chars = max_chars
+        self.per_owner = per_owner
+        self.max_age = max_age
         self.memory: dict[str, dict] = {}
+        self.index: dict[str, dict[str, float]] = {}
         self.lock = threading.Lock()
         if self.dir:
             self.dir.mkdir(parents=True, exist_ok=True)
+            self._load_index()
+
+    def _load_index(self) -> None:
+        """Rebuild the index from the files. A snapshot written before owners were recorded
+        counts under the owner "" and expires by its file's age."""
+        for path in self.dir.glob("*.json"):
+            try:
+                written = path.stat().st_mtime
+                owner = json.loads(path.read_text()).get("owner", "")
+            except (OSError, ValueError, AttributeError):
+                continue
+            self.index.setdefault(str(owner), {})[path.stem] = written
+        with self.lock:
+            self._prune(time.time())
 
     @staticmethod
     def key(owner: str, tag: str | None, url: str) -> str:
         return hashlib.sha256(json.dumps([owner, tag, url]).encode()).hexdigest()[:40]
 
+    def _drop(self, key: str) -> None:
+        if self.dir is None:
+            self.memory.pop(key, None)
+            return
+        try:
+            (self.dir / f"{key}.json").unlink()
+        except OSError:
+            pass
+
+    def _prune(self, now: float) -> None:
+        """Forget snapshots past max_age, then each owner's oldest past per_owner (lock held)."""
+        for owner, keys in list(self.index.items()):
+            for key, written in list(keys.items()):
+                if now - written > self.max_age:
+                    del keys[key]
+                    self._drop(key)
+            if len(keys) > self.per_owner:
+                for key in sorted(keys, key=keys.get)[: len(keys) - self.per_owner]:
+                    del keys[key]
+                    self._drop(key)
+            if not keys:
+                del self.index[owner]
+
+    def _written(self, key: str) -> float | None:
+        for keys in self.index.values():
+            if key in keys:
+                return keys[key]
+        return None
+
     def get(self, key: str) -> dict | None:
         with self.lock:
+            written = self._written(key)
+            if written is None or time.time() - written > self.max_age:
+                return None
             if self.dir is None:
                 return self.memory.get(key)
             path = self.dir / f"{key}.json"
@@ -98,8 +154,15 @@ class Snapshots:
             except (OSError, ValueError):
                 return None
 
-    def put(self, key: str, snap: dict) -> None:
+    def put(self, key: str, snap: dict, owner: str = "") -> None:
         with self.lock:
+            snap = {**snap, "owner": owner}
+            now = time.time()
+            for other, keys in self.index.items():
+                if other != owner:
+                    keys.pop(key, None)
+            self.index.setdefault(owner, {})[key] = now
+            self._prune(now)
             if self.dir is None:
                 self.memory[key] = snap
                 return
@@ -110,6 +173,7 @@ class Snapshots:
                 os.replace(tmp, path)
             except OSError as exc:
                 # A full or read-only disk costs the next comparison, not this scrape.
+                self.index.get(owner, {}).pop(key, None)
                 log.warning("change tracking: could not keep a snapshot: %s", type(exc).__name__)
 
     def track(self, owner: str, url: str, markdown: str, status: int, options: dict) -> dict:
@@ -121,7 +185,7 @@ class Snapshots:
         if status in GONE:
             # Gone now: removed if it was there before, and the baseline stays what it was.
             out["changeStatus"] = "removed" if previous and not previous.get("gone") else ("same" if previous else "new")
-            self.put(key, {"at": now, "markdown": previous["markdown"] if previous else "", "gone": True})
+            self.put(key, {"at": now, "markdown": previous["markdown"] if previous else "", "gone": True}, owner)
             return out
         markdown = markdown[: self.max_chars]
         if previous is None or previous.get("gone"):
@@ -130,5 +194,5 @@ class Snapshots:
             out["changeStatus"] = "same" if _normal(previous["markdown"]) == _normal(markdown) else "changed"
         if out["changeStatus"] == "changed" and "git-diff" in options["modes"]:
             out["diff"] = git_diff(previous["markdown"] if previous else "", markdown)
-        self.put(key, {"at": now, "markdown": markdown})
+        self.put(key, {"at": now, "markdown": markdown}, owner)
         return out
