@@ -124,7 +124,7 @@ META_CONTENT = re.compile(r"""\scontent\s*=\s*(["'])(.*?)\1""", re.I | re.S)
 
 def _meta(raw: str, *names: str) -> str:
     """A <meta name|property=...>'s content. Each tag's scan stops at the next "<", so hostile
-    markup costs linear time (penates#95)."""
+    markup costs linear time."""
     tags = META.findall(raw or "")
     for name in names:
         named = re.compile(rf"""\s(?:name|property)\s*=\s*["']{re.escape(name)}["']""", re.I)

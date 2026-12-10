@@ -141,7 +141,7 @@ def test_rest_raw_auth_and_type(tmp_path, monkeypatch):
         assert r.headers["content-type"].startswith("application/rss+xml") and r.headers["x-bilatu-via"] == "pia/crw/http"
         r = client.get("/v1/fetch", params={"url": "https://example.org/a"}, headers={"Authorization": "Bearer tok-123"})
         assert r.json()["ok"] and r.json()["markdown"].startswith("# Hello")
-        # The site's bytes are served from Bilatu's origin: never sniffed, sandboxed (penates#95).
+        # The site's bytes are served from Bilatu's origin: never sniffed, sandboxed.
         r = client.get("/v1/raw", params={"url": "https://example.org/feed"}, headers={"Authorization": "Bearer tok-123"})
         assert r.headers["x-content-type-options"] == "nosniff" and r.headers["content-security-policy"] == "sandbox"
 
@@ -469,7 +469,7 @@ def test_altcha_captcha_is_a_refusal():
 
 
 def test_browse_contexts_are_per_token(tmp_path, monkeypatch):
-    """camofox keeps cookies and sign-ins per user id: two tokens must never share one (penates#95)."""
+    """camofox keeps cookies and sign-ins per user id: two tokens must never share one."""
     from starlette.testclient import TestClient
     users = []
 

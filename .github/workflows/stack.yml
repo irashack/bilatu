@@ -15,7 +15,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Read-only job token: these jobs only read the repository (penates#95).
+# Read-only job token: these jobs only read the repository.
 permissions:
   contents: read
 

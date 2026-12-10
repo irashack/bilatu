@@ -169,7 +169,7 @@ def test_map_asks_for_limit_and_falls_back_to_page_links(app):
         ROUTES[("pia-crw", "/v1/scrape")] = crw_ok(md=PAGE)
 
 
-# A path that makes `(a|aa)+$` backtrack for seconds in Python's re (penates#95).
+# A path that makes `(a|aa)+$` backtrack for seconds in Python's re.
 SLOW_PATH = "/" + "a" * 34 + "!"
 
 
