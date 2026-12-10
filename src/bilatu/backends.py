@@ -287,7 +287,7 @@ class Crw:
         r.raise_for_status()
         job = r.json().get("id")
         if not job:
-            raise RuntimeError(f"crw did not start a crawl: {r.text[:200]}")
+            raise RuntimeError(_scrub(f"crw did not start a crawl: {r.text[:200]}"))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + poll_seconds
         status = "timeout"
@@ -643,6 +643,14 @@ def snapshot_markdown(snapshot: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", md).strip() + "\n"
 
 
+_URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>()]+")
+# A sidecar named by host and port alone, as httpx and proxies print it ("crw:3000").
+_HOST_PORT = re.compile(r"\b(?=[a-zA-Z0-9.-]*[a-zA-Z])[a-zA-Z0-9][a-zA-Z0-9.-]*:\d{2,5}\b")
+
+
 def _scrub(text: str) -> str:
-    """Drop credentials from any URL a backend echoes back."""
-    return re.sub(r"//[^/@\s]*@", "//***@", text)
+    """Drop every URL and host:port from text a backend or an exception echoes back: those name
+    Bilatu's sidecars and their proxies (and sometimes credentials), never anything the caller
+    needs."""
+    text = re.sub(r"//[^/@\s]*@", "//***@", text)
+    return _HOST_PORT.sub("<host>", _URL.sub("<url>", text))

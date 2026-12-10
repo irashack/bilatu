@@ -42,6 +42,8 @@ MAX_MAP = 1000
 MAX_CRAWL_PAGES = 50
 MAX_CRAWL_DEPTH = 3
 CRAWLS_AT_ONCE = 4
+# One token may run only this many of them, so it can't hold every slot.
+CRAWLS_PER_TOKEN = 2
 CRAWL_KEEP_SECONDS = 3600
 CRAWLS_KEPT = 100
 # Path filters run Python regular expressions on the event loop: keep them small.
@@ -471,8 +473,11 @@ class Firecrawl:
     async def crawl(self, body: dict, version: int, request: Request) -> dict:
         url = await self._target(body)
         self._expire()
-        running = sum(1 for j in self.crawls.values() if j.status == "scraping")
-        if running >= CRAWLS_AT_ONCE or len(self.crawls) >= CRAWLS_KEPT:
+        owner = _owner(request)
+        running = [j for j in self.crawls.values() if j.status == "scraping"]
+        if sum(1 for j in running if hmac.compare_digest(j.client, owner)) >= CRAWLS_PER_TOKEN:
+            raise FirecrawlError(429, f"this token already runs {CRAWLS_PER_TOKEN} crawls: wait for one to finish")
+        if len(running) >= CRAWLS_AT_ONCE or len(self.crawls) >= CRAWLS_KEPT:
             raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
         paths = _path_filter(body)
         limit = _int(body, "limit", 10, 1, MAX_CRAWL_PAGES)
@@ -495,7 +500,7 @@ class Firecrawl:
         if filtered or external or subdomains:
             warnings.append("path and host options filter the pages found; they do not steer the crawl")
 
-        job = Crawl(id=str(uuid.uuid4()), client=_owner(request), url=url)
+        job = Crawl(id=str(uuid.uuid4()), client=owner, url=url)
 
         def keep(page_url: str) -> bool:
             path = (urlsplit(page_url).path or "/")[:MAX_PATH_CHARS]

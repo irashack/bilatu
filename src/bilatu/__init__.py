@@ -1,3 +1,3 @@
 """Bilatu ("search" in Basque): search, fetch and browse for agents and apps."""
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"

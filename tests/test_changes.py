@@ -82,3 +82,47 @@ def test_scrape_tracks_changes(tmp_path, monkeypatch):
         assert v1["data"]["changeTracking"]["changeStatus"] == "same" and "markdown" in v1["data"]
         assert "changeTracking mode json" in v1["warning"]
     assert len(list((tmp_path / "changes").glob("*.json"))) == 3
+
+
+def test_snapshots_are_capped_per_token(tmp_path):
+    """One token's tracking can't grow the disk without bound: past the cap its least recently
+    scraped snapshots go, and another token's stay."""
+    opts = {"modes": [], "tag": None}
+    snaps = Snapshots(str(tmp_path), 1000, per_owner=3)
+    snaps.track("other", "https://keep.example/", "kept", 200, opts)
+    for i in range(5):
+        snaps.track("t", f"https://a.example/{i}", "page", 200, opts)
+    assert len(list(tmp_path.glob("*.json"))) == 4
+    assert snaps.track("t", "https://a.example/0", "page", 200, opts)["changeStatus"] == "new"
+    assert snaps.track("t", "https://a.example/4", "page", 200, opts)["changeStatus"] == "same"
+    assert snaps.track("other", "https://keep.example/", "kept", 200, opts)["changeStatus"] == "same"
+    # The cap holds across a restart, which rebuilds the index from the files.
+    again = Snapshots(str(tmp_path), 1000, per_owner=2)
+    assert len(list(tmp_path.glob("*.json"))) == 3
+    assert again.track("other", "https://keep.example/", "kept", 200, opts)["changeStatus"] == "same"
+
+
+def test_snapshots_expire(tmp_path, monkeypatch):
+    import os
+    import time as time_mod
+    opts = {"modes": [], "tag": None}
+    snaps = Snapshots(str(tmp_path), 1000, max_age=60)
+    snaps.track("t", "https://a.example/", "one", 200, opts)
+    now = time_mod.time()
+    monkeypatch.setattr("bilatu.changes.time.time", lambda: now + 120)
+    assert snaps.track("t", "https://a.example/", "one", 200, opts)["changeStatus"] == "new"
+    monkeypatch.undo()
+    # A snapshot file from before owners were recorded expires by its age on the next start.
+    old = tmp_path / ("0" * 40 + ".json")
+    old.write_text(json.dumps({"at": "2020-01-01T00:00:00.000Z", "markdown": "x"}))
+    os.utime(old, (now - 3600, now - 3600))
+    Snapshots(str(tmp_path), 1000, max_age=60)
+    assert not old.exists()
+
+
+def test_snapshots_in_memory_are_capped():
+    opts = {"modes": [], "tag": None}
+    snaps = Snapshots(None, 1000, per_owner=2)
+    for i in range(4):
+        snaps.track("t", f"https://a.example/{i}", "page", 200, opts)
+    assert len(snaps.memory) == 2

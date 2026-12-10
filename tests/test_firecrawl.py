@@ -335,3 +335,56 @@ def test_hostile_html_metadata_is_fast():
             '<header>kept</header><script>x()</script><p>text</p><style>p{}</style>')
     assert title_of("", page) == "A & B" and _meta(page, "description", "og:description") == "Spines"
     assert html_text(page).split() == ["kept", "text"]
+
+
+def test_crawls_are_capped_per_token(tmp_path, monkeypatch):
+    """One token can't hold every crawl slot: past CRAWLS_PER_TOKEN running it gets a 429, and
+    another token can still start one."""
+    from starlette.testclient import TestClient
+    from bilatu import firecrawl
+
+    def still_scraping(req):
+        return httpx.Response(200, json={"status": "scraping", "data": []})
+
+    routes = {**ROUTES, ("pia-crw", "/v1/crawl/job1"): still_scraping}
+    app = _app(tmp_path, monkeypatch, routes, tokens=f"hermes:{TOKEN}\nother:fc-other-456\n")
+    mine, theirs = {"Authorization": f"Bearer {TOKEN}"}, {"Authorization": "Bearer fc-other-456"}
+    body = {"url": "https://docs.example/"}
+    with TestClient(app) as c:
+        jobs = [c.post("/v2/crawl", json=body, headers=mine).json()["id"]
+                for _ in range(firecrawl.CRAWLS_PER_TOKEN)]
+        r = c.post("/v2/crawl", json=body, headers=mine)
+        assert r.status_code == 429 and "this token" in r.json()["error"]
+        assert c.post("/v2/crawl", json=body, headers=theirs).status_code == 200
+        # A cancelled crawl frees its slot.
+        assert c.delete(f"/v2/crawl/{jobs[0]}", headers=mine).json()["success"]
+        assert c.post("/v2/crawl", json=body, headers=mine).status_code == 200
+
+
+def test_failed_steps_do_not_name_sidecars(tmp_path, monkeypatch):
+    """A backend's error text and an httpx exception's message reach `tried` without the
+    sidecars' or proxies' URLs and host:port."""
+    from starlette.testclient import TestClient
+    from bilatu.backends import _scrub
+
+    assert _scrub("proxy http://user:pw@gluetun:8888/x refused") == "proxy <url> refused"
+    assert _scrub("Client error '500' for url 'http://camofox:9377/tabs/1'") == "Client error '500' for url '<url>'"
+    assert _scrub("connect to crw-pia:3000 failed") == "connect to <host> failed"
+    assert _scrub("no answer in 30 s; HTTP 503") == "no answer in 30 s; HTTP 503"
+
+    def crw_fails(req):
+        return httpx.Response(200, json={"success": False, "error": "upstream proxy http://pia-gluetun:8888 refused",
+                                         "data": {"markdown": "", "metadata": {"statusCode": 502}}})
+
+    def trawl_fails(req):
+        return httpx.Response(200, json={"status": "error", "message": "tier 4 via socks5://nord-proxy:1080 failed",
+                                         "statusCode": 502})
+
+    routes = {("pia-crw", "/v1/scrape"): crw_fails, ("nord-crw", "/v1/scrape"): crw_fails,
+              ("pia-trawl", "/scrape"): trawl_fails, ("nord-trawl", "/scrape"): trawl_fails}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        r = c.get("/v1/fetch", params={"url": "https://example.org/h"}, headers=auth)
+        assert r.status_code == 502 and r.json()["tried"]
+        for name in ("gluetun", "8888", "nord-proxy", "1080"):
+            assert name not in r.text
