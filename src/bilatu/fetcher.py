@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 
-from . import boilerplate, ocr
+from . import boilerplate, ocr, sites
 from .backends import (Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
                        snapshot_markdown)
 from .htmlmd import html_markdown
@@ -65,6 +65,13 @@ class Fetcher:
     # --- fetching ----------------------------------------------------------------------------
 
     async def fetch(self, url: str, raw: bool = False, fresh: bool = False) -> Page:
+        better = sites.rewrite(url)
+        page = await self._fetch(better, raw, fresh)
+        if better != url and page.ok and not page.note:
+            page.note = f"read from {better} (the address asked for asks for a login)"
+        return page
+
+    async def _fetch(self, url: str, raw: bool, fresh: bool) -> Page:
         url = await check_target(url, self.cfg.allow_private_targets)
         key = ("raw" if raw else "md", url)
         if not fresh and (hit := self.cache.get(key)) is not None:
@@ -84,6 +91,13 @@ class Fetcher:
         except asyncio.TimeoutError:
             return out_of_time(f"waiting for another request to {site}")
         async with turn:
+            if not raw and sites.discourse_raw(url):
+                found = await self._discourse(url, site, deadline)
+                if found is not None:
+                    page, lane = found
+                    tried.append(f"{lane.name}/crw: ok (Discourse's raw view)")
+                    return self._success(page, lane, key, site, tried)
+                tried.append("Discourse's raw view: no answer, reading the page")
             steps = self.steps(site)
             rendered: set[str] = set()
             needs_render = False
@@ -153,6 +167,39 @@ class Fetcher:
         self._remember(site, lane.name)
         self.cache.put(key, page, self.cfg.fetch_cache_ttl)
         return page
+
+    async def _discourse(self, url: str, site: str, deadline: float) -> tuple[Page, Lane] | None:
+        """Every post of a Discourse topic from its raw view, through the site's first crw, or None
+        when that view doesn't answer as Discourse's (the page itself is fetched then)."""
+        lane = next((lane for lane in self.lanes_for(site) if lane.crw), None)
+        if lane is None:
+            return None
+        pages: list[str] = []
+        via, count, posts = "", 0, 0
+        for n in range(1, sites.DISCOURSE_MAX_PAGES + 1):
+            left = deadline - time.monotonic()
+            if left <= 1:
+                break
+            try:
+                page = await asyncio.wait_for(self._one(lane, "crw", sites.discourse_raw(url, n), True, site),
+                                              min(left, self.cfg.crw_timeout))
+            except asyncio.TimeoutError:
+                break
+            await check_landing(page.landed, self.cfg.allow_private_targets)
+            count = sites.discourse_posts(page.raw or page.markdown) if page.ok else 0
+            if not count:
+                break
+            pages.append(page.raw or page.markdown)
+            via, posts = page.via, posts + count
+            if count < sites.DISCOURSE_PAGE_SIZE:
+                break
+        if not pages:
+            return None
+        more = len(pages) == sites.DISCOURSE_MAX_PAGES and count == sites.DISCOURSE_PAGE_SIZE
+        page = Page(url, status=200, markdown=sites.discourse_markdown(url, pages, more), via=via,
+                    title=sites.discourse_title(url),
+                    note=f"every post ({posts}{'+' if more else ''}), from Discourse's raw view")
+        return page, lane
 
     def camofox(self) -> Camofox:
         """A camofox-browser client with a browser context of its own: cookies a site sets during

@@ -37,6 +37,20 @@ NEEDS_JS = re.compile(
     r"loading\.\.\.",
     re.I,
 )
+# A page that asks the reader to sign in instead of showing the content (old Reddit, a login page a
+# link redirected to). donsetch (github.com/dondai44423/donsetch) names this outcome apart from a
+# challenge (its wall.auth); the patterns here are our own. Counted only on a short page, so an
+# article that mentions signing in, or a page with a sign-in link beside its content, still passes.
+LOGIN_WALL = re.compile(
+    r"(?:log|sign) ?in to (?:continue|use|view|see|read|access)\b|accounts? (?:is|are) required|"
+    r"you (?:must|need to) (?:be )?(?:log|sign)(?:ged)? ?in\b|please (?:log|sign) ?in\b|"
+    r"log ?in or sign ?up|(?:login|sign ?in) (?:is )?required|join (?:now )?to (?:view|see)\b",
+    re.I,
+)
+PASSWORD_FIELD = re.compile(r"<input\b[^<>]*\btype\s*=\s*[\"']?password", re.I)
+LOGIN_WALL_CHARS = 1200
+# A password box alone is a weaker sign (a site's header may carry one): a shorter page only.
+LOGIN_FORM_CHARS = 600
 BLOCK_STATUS = {401, 403, 407, 429, 503}
 # A page whose readable text is shorter than this came back empty, whatever its status said.
 MIN_CONTENT_CHARS = 64
@@ -132,6 +146,10 @@ def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
         return f"challenge page ({status or 'no status'})"
     if BLOCK_WORDS.search(body[:3000]) and chars < 1500:
         return f"challenge page ({status or 'no status'})"
+    # A sign-in page is a refusal like a challenge: another lane may be shown the content.
+    if ((chars < LOGIN_WALL_CHARS and LOGIN_WALL.search(body[:3000]))
+            or (chars < LOGIN_FORM_CHARS and html and PASSWORD_FIELD.search(html[:200000]))):
+        return f"login wall ({status or 'no status'})"
     # A short "turn JavaScript on" shell is named as such, so a browser gets its turn.
     if chars < 600 and NEEDS_JS.search(body[:4000] + html[:20000]):
         return f"empty page ({status or 'no status'}: it needs JavaScript)"

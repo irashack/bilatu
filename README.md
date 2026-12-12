@@ -41,12 +41,20 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   `<location>.s_<hash of the site>`), so a site sees one visitor rather than a crowd.
 - **A success has to hold content.** A page that comes back with a 200 but is empty, only a
   "turn JavaScript on" shell, or a challenge interstitial (Cloudflare, DataDome, PerimeterX,
-  Imperva, AWS WAF, Vercel, DDoS-Guard, Anubis and the like) counts as a refusal: Bilatu tries the
+  Imperva, AWS WAF, Vercel, DDoS-Guard, Anubis and the like) or a short sign-in page ("log in to
+  continue", a lone password box) counts as a refusal: Bilatu tries the
   next tool, then the next lane, and never caches it or remembers that lane for the site. Data
   is content however short: a declared type other than HTML (JSON, XML, a feed, plain text), a
   body that parses as JSON, or a browser's view of a text response (an IP echo, a status
   answer). `min_content_chars` (default 64) sets how
   little readable text counts as empty.
+- **A few sites have a better door.** old.reddit.com asks every visitor to log in, so its pages are
+  read from www.reddit.com (the `note` says so). A Discourse topic (`/t/<slug>/<id>`) loads its
+  replies by script, so a plain read gets the first post; Bilatu first asks the forum's own raw
+  view (`/raw/<id>`, 100 posts a page, up to 500) through the site's first crw and returns every
+  post as a section headed by its number, author and time. When that view doesn't answer as
+  Discourse's, the page itself is fetched as usual. The idea of per-site routes comes from
+  [donsetch](https://github.com/dondai44423/donsetch)'s domain adapters; no code is taken from it.
 - **Cookie banners and app shells aren't pages.** A consent manager's banner and preference panel
   (OneTrust, Cookiebot, Didomi and the like) and its CSS are cut from what a fetch returns. When
   they, or a stylesheet, or a client-side app's shell that never rendered (Salesforce Lightning's
