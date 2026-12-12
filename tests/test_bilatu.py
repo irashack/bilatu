@@ -75,11 +75,59 @@ async def test_trawl_then_next_lane_and_memory(tmp_path):
         assert page.ok and page.via.startswith("nord/") and page.raw == RSS
         assert [t.split(":")[0] for t in page.tried] == ["pia/crw", "pia/trawl", "nord/crw"]
         assert "secret" not in json.dumps(page.tried)
-        assert json.loads(state.read_text()) == {"lanes": {"example.org": "nord"}}
+        assert json.loads(state.read_text()) == {"lanes": {"example.org": "nord"},
+                                                 "steps": {"example.org": "nord/crw"}}
         calls.clear()
         await f.fetch("https://example.org/other", raw=True)
         assert calls[0] == ("nord-crw", "/v1/scrape")      # the remembered lane goes first
     assert Fetcher(cfg(state_file=str(state)), None).memory == {"example.org": "nord"}
+
+
+async def test_remembered_step_goes_first(tmp_path):
+    """A site only trawl reads: the repeat fetch starts at trawl, not at every lane's crw (#6607)."""
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("nord-crw", "/v1/scrape"): crw_blocked,
+              ("pia-trawl", "/scrape"): trawl_ok}
+    state = tmp_path / "state.json"
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(state_file=str(state), ladder="crw-first"), c)
+        page = await f.fetch("https://medium.example/a")
+        assert page.ok and [t.split(":")[0] for t in page.tried] == ["pia/crw", "nord/crw", "pia/trawl"]
+        assert json.loads(state.read_text())["steps"] == {"medium.example": "pia/trawl"}
+        calls.clear()
+        page = await f.fetch("https://medium.example/b")
+        assert page.ok and calls == [("pia-trawl", "/scrape")]
+        assert page.tried == ["pia/trawl (worked last time): ok"]
+    # It survives a restart, and an old state file with lanes only still loads.
+    assert Fetcher(cfg(state_file=str(state)), None).step_memory == {"medium.example": "pia/trawl"}
+    state.write_text(json.dumps({"lanes": {"x.example": "nord"}}))
+    old = Fetcher(cfg(state_file=str(state)), None)
+    assert old.memory == {"x.example": "nord"} and old.step_memory == {}
+
+
+async def test_remembered_step_that_fails_falls_back_to_the_ladder(tmp_path):
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_ok(), ("nord-trawl", "/scrape"): trawl_fail}
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"lanes": {"example.org": "nord"}, "steps": {"example.org": "nord/trawl"}}))
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(state_file=str(state), ladder="crw-first"), c)
+        page = await f.fetch("https://example.org/a")
+    assert page.ok and calls[0] == ("nord-trawl", "/scrape") and page.via == "pia/crw/http"
+    assert page.tried[0].startswith("nord/trawl (worked last time): ")
+    assert json.loads(state.read_text())["steps"] == {"example.org": "pia/crw"}
+
+
+async def test_remembered_step_unknown_or_unfit_is_ignored(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"steps": {"a.example": "gone/crw", "b.example": "pia/render",
+                                           "c.example": "browser", "d.example": 7}}))
+    f = Fetcher(cfg(state_file=str(state), render_renderer="camoufox"), None)
+    assert f.remembered("a.example", False) is None
+    assert f.remembered("b.example", True) is None          # raw mode never renders
+    assert f.remembered("c.example", True) is None
+    assert f.remembered("c.example", False) == (None, "browser")
+    assert "d.example" not in f.step_memory
 
 
 async def test_cache_and_fresh():

@@ -154,10 +154,28 @@ def strip_consent(markdown: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", out).strip() + ("\n" if out.strip() else "")
 
 
+# GitHub's page chrome: the session banners every page carries, and the per-comment controls a
+# signed-out reader sees (homelab-ops #6610: a discussion's markdown opens with three banners).
+GITHUB_SESSION = re.compile(
+    r"(?:You (?:signed in with|signed out in|switched accounts on) another tab or window\. "
+    r"\[?Reload\]?(?:\([^)]*\))? to refresh your session\.\s*)+(?:Dismiss alert)?[ \t]*")
+GITHUB_CHROME = re.compile(r"(?m)^[ \t]*(?:You can\u2019t perform that action at this time\.|"
+                           r"You can't perform that action at this time\.|Comment options|All reactions)[ \t]*$\n?")
+GITHUB_VOTE = re.compile(r"(\d[\d,.]*[kK]?)?[ \t]*You must be logged in to vote[ \t]*")
+
+
+def strip_github(markdown: str) -> str:
+    if "refresh your session" not in markdown and "perform that action" not in markdown:
+        return markdown
+    out = GITHUB_SESSION.sub("", markdown)
+    out = GITHUB_CHROME.sub("", out)
+    return GITHUB_VOTE.sub(lambda m: f"{m.group(1)} votes" if m.group(1) else "", out)
+
+
 def strip(markdown: str) -> str:
-    """Fetched markdown without consent panels and consent-manager CSS (all CSS when the page is
-    mostly CSS)."""
-    text = strip_consent(strip_css(markdown, force=css_share(markdown) > 0.3))
+    """Fetched markdown without consent panels, consent-manager CSS (all CSS when the page is
+    mostly CSS) and GitHub's session banners."""
+    text = strip_consent(strip_css(strip_github(markdown), force=css_share(markdown) > 0.3))
     # Nothing removed: the page as it came, whitespace and all.
     return markdown if " ".join(text.split()) == " ".join(markdown.split()) else text
 

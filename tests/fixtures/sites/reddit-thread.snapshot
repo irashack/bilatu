@@ -1,0 +1,127 @@
+- link "Skip to main content" [e1]:
+  - /url: "#main-content"
+- text: "Self Hosted Search Engine : r/selfhosted"
+- banner:
+  - navigation:
+    - link "Log In" [e6]:
+      - /url: https://www.reddit.com/login/
+- main:
+  - button "Back" [e10]:
+    - img
+    - text: Back
+  - link "Go to selfhosted" [e11]:
+    - /url: https://www.reddit.com/r/selfhosted/
+  - group:
+    - link "r/selfhosted" [e12]:
+      - /url: https://www.reddit.com/r/selfhosted/
+    - time: 1y ago
+    - 'link "Author: Alternative-Pea-2204"':
+      - /url: https://www.reddit.com/user/Alternative-Pea-2204/
+      - text: u/Alternative-Pea-2204
+  - button "Open user actions" [e13]:
+    - img
+  - 'heading "Post Title: Self Hosted Search Engine" [level=1]': Self Hosted Search Engine
+  - paragraph: After several years of using my little utility myself, I decided to fix it up and publish it.
+  - paragraph:
+    - link "https://github.com/aflin/Self_Hosted_Search_Engine" [e14]:
+      - /url: https://github.com/aflin/Self_Hosted_Search_Engine
+  - paragraph: "- Automatic Page Indexing"
+  - button "Upvote" [e17]:
+    - img
+    - text: Upvote
+  - text: "67"
+  - button "Downvote" [e18]:
+    - img
+    - text: Downvote
+  - button "25 Go to comments" [e19]
+  - button "Share" [e20]
+  - button "Sort by Best" [e23]: Best
+  - region "Comments":
+    - heading "Comments Section" [level=1]
+    - article "Comment from CTRLShiftBoost 1 year ago":
+      - link "CTRLShiftBoost's profile --- avatar" [e25]:
+        - /url: https://www.reddit.com/user/CTRLShiftBoost/
+        - img "u/CTRLShiftBoost avatar"
+      - link "CTRLShiftBoost's profile" [e26]:
+        - /url: https://www.reddit.com/user/CTRLShiftBoost/
+        - text: CTRLShiftBoost
+      - link "1y ago" [e27]:
+        - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3mdiqj/
+        - time: 1y ago
+      - paragraph: How is this different than a standard history in your browser.
+      - paragraph: Unless it allows you to search things within the page that might not show up in the title of the page?
+      - button "Upvote" [e301]:
+        - img
+        - text: Upvote
+      - text: "824"
+      - img
+      - 'article "Comment thread level 1: Reply from Alternative-Pea-2204 1 year ago"':
+        - link "Alternative-Pea-2204's profile" [e29]:
+          - /url: https://www.reddit.com/user/Alternative-Pea-2204/
+          - text: Alternative-Pea-2204
+        - link "1y ago" [e30]:
+          - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3oacuu/
+          - time: 1y ago
+        - paragraph: Yes, it is a full text search engine. All the text content on pages you visit is indexed.
+        - img
+        - 'article "Comment thread level 2: Reply from CTRLShiftBoost 1 year ago"':
+          - link "CTRLShiftBoost's profile" [e32]:
+            - /url: https://www.reddit.com/user/CTRLShiftBoost/
+            - text: CTRLShiftBoost
+          - link "1y ago" [e33]:
+            - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3obmkv/
+            - time: 1y ago
+          - paragraph: I kinda figured but didn’t want to assume. Hrm. Got me interested that’s for sure.
+          - button "1 more reply" [e34]:
+            - img
+            - text: 1 more reply
+    - article "Comment from [deleted] 1 year ago":
+      - img
+      - text: "[deleted]"
+      - link "1y ago" [e41]:
+        - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3rn0mt/
+        - time: 1y ago
+      - paragraph: Nice!
+      - paragraph: What's the backend? I would like to self host for the whole family or organisation.
+      - img
+      - 'article "Comment thread level 1: Reply from Alternative-Pea-2204 1 year ago"':
+        - link "Alternative-Pea-2204's profile" [e43]:
+          - /url: https://www.reddit.com/user/Alternative-Pea-2204/
+          - text: Alternative-Pea-2204
+        - link "1y ago" [e44]:
+          - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3safcc/
+          - time: 1y ago
+        - paragraph:
+          - text: Backend is included in the docker. Its a stripped down version of rampart javascript.
+          - link "https://rampart.dev/" [e45]:
+            - /url: https://rampart.dev/
+          - text: If you don't plan to use the docker image, download and install rampart.
+        - paragraph: Enjoy!
+    - article "Comment from bpadair31 1 year ago":
+      - link "bpadair31's profile" [e48]:
+        - /url: https://www.reddit.com/user/bpadair31/
+        - text: bpadair31
+      - link "1y ago" [e49]:
+        - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3lrl6a/
+        - time: 1y ago
+      - paragraph: I use searxng, I can search the whole web with it, not just the sites I’ve visited before.
+      - button "3 more replies" [e56]:
+        - img
+        - text: 3 more replies
+    - article "Comment from colonelmattyman 1 year ago":
+      - link "colonelmattyman's profile" [e58]:
+        - /url: https://www.reddit.com/user/colonelmattyman/
+        - text: colonelmattyman
+      - link "1y ago" [e59]:
+        - /url: https://www.reddit.com/r/selfhosted/comments/1m208d8/comment/n3lheeo/
+        - time: 1y ago
+      - text: Edited
+      - time: 1y ago
+      - paragraph: Ooh you could name it SHoSeEn - Shoseen.
+- complementary "Related Posts Section":
+  - heading "Related Posts Section" [level=1]: More posts you may like
+  - list:
+    - listitem:
+      - link "Self-hosted search engine?" [e92]:
+        - /url: https://www.reddit.com/r/selfhosted/comments/1ig6frm/selfhosted_search_engine/
+      - text: 72 upvotes 43 comments
