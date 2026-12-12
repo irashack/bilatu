@@ -19,7 +19,8 @@ from .backends import Camofox, Crw, Degoog, SearXNG
 from .config import Config
 from .engines import LaneSearch, SearchDegraded
 from .metrics import Metrics
-from .excerpt import excerpt
+from .excerpt import excerpt, head_tail
+from . import views
 from .fetcher import Fetcher
 from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
 
@@ -212,14 +213,52 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         text, info = excerpt(page.markdown or page.raw, query, limit, page.title)
         return {"markdown": text, "excerpt": info, **({"title": page.title} if page.title else {})}
 
+    def view_fields(page, query: str, max_chars: int | None, toc: bool, section: str,
+                    must_contain: list[str], whole: int) -> dict:
+        """The page as the caller asked: a table of contents, one section, a phrase check, an
+        excerpt, or the page (clipped to `whole` characters)."""
+        text = page.markdown or page.raw
+        out: dict = {"title": page.title} if page.title else {}
+        if page.partial:
+            out["partial"] = True
+        if must_contain:
+            out["must_contain"] = views.must_contain(text, must_contain, page.partial)
+        if toc:
+            out["toc"] = views.toc(text)
+            return out
+        if section:
+            found = views.section(text, section)
+            if found is None:
+                out["section"] = {"id": section, "error": "no such section; ask for toc to list them"}
+                return out
+            body, info = found
+            limit = min(max_chars or cfg.max_chars, cfg.max_chars)
+            out.update(markdown=head_tail(body, limit), section={**info, "chars_total": len(body)})
+            return out
+        if query or max_chars is not None:
+            out.update(excerpt_fields(page, query, max_chars))
+        else:
+            out.pop("title", None)
+            if not must_contain:
+                out["markdown"] = _clip(text, whole) if whole else text
+        return out
+
     @mcp.tool(description="Pass query (the question you are reading the page for) and max_chars (e.g. 8000) "
                           "to return only the sections that answer it, in page order, with gaps marked. "
                           "Without a query, max_chars keeps the start and end of the page. "
                           "Read one web page as markdown. `fresh` skips the cache. When every exit is "
                           "refused the result says blocked: use another source instead of retrying. "
                           "A scanned PDF is read with OCR (`note` says so); when that fails, `reason` "
-                          "is pdf_scanned, not blocked.")
-    async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "") -> dict:
+                          "is pdf_scanned, not blocked. "
+                          "toc=true lists the headings with section ids; section=\"s3\" (or a heading) "
+                          "returns that section. must_contain=[up to 8 phrases] checks a claim cheaply: "
+                          "each phrase's count, sections and excerpts, and only those unless you also ask "
+                          "for a query, section or max_chars; a phrase is `unverified`, not `absent`, "
+                          "when Bilatu read only part of the page (`partial`). YouTube videos come with "
+                          "their transcript, Reddit threads as a comment tree, Stack Exchange questions "
+                          "with their answers by votes.")
+    async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "",
+                    toc: bool = False, section: str = "", must_contain: list[str] | None = None) -> dict:
         try:
             page = await state.fetcher.fetch(url, fresh=fresh)
         except TargetRefused as exc:
@@ -228,10 +267,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         if page.note:
             out["note"] = page.note
         if page.ok:
-            if query or max_chars is not None:
-                out.update(excerpt_fields(page, query, max_chars))
-            else:
-                out["markdown"] = _clip(page.markdown or page.raw, min(30000, cfg.max_chars))
+            out.update(view_fields(page, query, max_chars, toc, section, list(must_contain or []),
+                                   min(30000, cfg.max_chars)))
         else:
             out.update(blocked=page.blocked, error=page.error, tried=page.tried)
             if page.reason:
@@ -357,10 +394,16 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         if page.note:
             body["note"] = page.note
         if page.ok:
-            if "query" in params or limit is not None:
-                body.update(excerpt_fields(page, params.get("query", ""), limit))
-            else:
-                body["markdown"] = page.markdown or page.raw
+            phrases = params.getlist("must_contain")
+            if len(phrases) > views.MAX_PHRASES:
+                return JSONResponse({"error": f"must_contain takes at most {views.MAX_PHRASES} phrases"},
+                                    status_code=400)
+            query = params.get("query", "")
+            if "query" in params and not query and limit is None:
+                # ?query= alone asked for the excerpt view before: keep its full-budget answer.
+                limit = cfg.max_chars
+            body.update(view_fields(page, query, limit, params.get("toc") in ("1", "true"),
+                                    params.get("section", ""), phrases, 0))
             return JSONResponse(body)
         body.update(blocked=page.blocked, error=page.error, tried=page.tried)
         if page.reason:

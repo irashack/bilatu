@@ -43,6 +43,12 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
   `[… 3 sections omitted …]`. When the answer may sit in an omitted part, fetch again with a
   different `query` rather than the whole page. With `max_chars` and no `query`, you get the start
   and end of the page. The result's `excerpt` says what was kept (`mode`, `chars_total`).
+- **Long docs: contents first.** `toc=true` lists the headings with ids; then `section="s7"`
+  reads one. To check a claim, pass `must_contain` (up to 8 phrases): each comes back `found`
+  with its count and excerpts, `absent`, or `unverified` when Bilatu read only part of the page
+  (`partial`), which is not evidence that the phrase is missing.
+- **Videos, threads, Q&A.** A YouTube URL returns the description and transcript; a Reddit
+  thread a comment tree with "served N of M"; a Stack Exchange question its answers by votes.
 - **Search snippets first.** A snippet often answers a simple fact; fetch only when it doesn't, or
   to cite the source. Don't fetch the same URL twice in one task.
 - **Dates matter.** For anything current, check the page's date and say how fresh it is.

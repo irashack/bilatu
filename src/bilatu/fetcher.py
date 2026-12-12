@@ -4,6 +4,7 @@ Each site remembers the lane that last got through, so later fetches go there fi
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from . import boilerplate, ocr, sites
+from . import boilerplate, ocr, reddit, sites, stackexchange, youtube
 from .backends import (Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
                        snapshot_markdown)
 from .htmlmd import html_markdown
@@ -36,25 +37,56 @@ class Fetcher:
         self.cache = TTLCache(cfg.cache_entries)
         self.memory: dict[str, str] = self._load_memory()
 
-    # --- lane memory -------------------------------------------------------------------------
+    # --- site memory -------------------------------------------------------------------------
+    # Per site: the lane that last got through (`lanes`), and the step that read it (`steps`:
+    # "<lane>/crw", "<lane>/render", "<lane>/trawl" or "browser"). The step goes first next
+    # time, so a site only trawl or a renderer can read doesn't pay the failed steps again.
 
     def _load_memory(self) -> dict[str, str]:
+        self.step_memory: dict[str, str] = {}
         if not self.cfg.state_file or not os.path.exists(self.cfg.state_file):
             return {}
         try:
             data = json.loads(Path(self.cfg.state_file).read_text())
+            self.step_memory = {k: v for k, v in (data.get("steps") or {}).items() if isinstance(v, str)}
             return {k: v for k, v in data.get("lanes", {}).items() if isinstance(v, str)}
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             return {}
 
-    def _remember(self, site: str, lane: str) -> None:
-        if self.memory.get(site) == lane:
+    def _remember(self, site: str, lane: str | None, tool: str) -> None:
+        step = f"{lane}/{tool}" if lane else tool
+        if (lane is None or self.memory.get(site) == lane) and self.step_memory.get(site) == step:
             return
-        self.memory[site] = lane
+        if lane:
+            self.memory[site] = lane
+        self.step_memory[site] = step
+        self._save()
+
+    def _save(self) -> None:
         if self.cfg.state_file:
             tmp = Path(self.cfg.state_file + ".tmp")
-            tmp.write_text(json.dumps({"lanes": self.memory}, sort_keys=True))
+            tmp.write_text(json.dumps({"lanes": self.memory, "steps": self.step_memory}, sort_keys=True))
             os.replace(tmp, self.cfg.state_file)
+
+    def _remember_lane(self, site: str, lane: str) -> None:
+        self.memory[site] = lane
+        self._save()
+
+    def remembered(self, site: str, raw: bool) -> tuple[Lane | None, str] | None:
+        """The step that last read `site`, when it can still run: (lane, tool), (None, "browser")."""
+        step = self.step_memory.get(site, "")
+        if step == "browser":
+            ok = not raw and self.cfg.camofox and self.cfg.render_renderer
+            return (None, "browser") if ok else None
+        name, _, tool = step.partition("/")
+        lane = next((lane for lane in self.cfg.lanes if lane.name == name), None)
+        if lane is None:
+            return None
+        if tool == "render" and lane.crw and lane.render and self.cfg.render_renderer and not raw:
+            return lane, tool
+        if tool in ("crw", "trawl") and getattr(lane, tool):
+            return lane, tool
+        return None
 
     def lanes_for(self, site: str) -> list[Lane]:
         lanes = list(self.cfg.lanes)
@@ -98,9 +130,32 @@ class Fetcher:
                     tried.append(f"{lane.name}/crw: ok (Discourse's raw view)")
                     return self._success(page, lane, key, site, tried)
                 tried.append("Discourse's raw view: no answer, reading the page")
-            steps = self.steps(site)
+            if not raw:
+                for route in (self._stackexchange, self._youtube, self._reddit):
+                    found = await route(url, site, deadline, tried)
+                    if found is not None:
+                        page, lane = found
+                        if lane is None:
+                            page.tried = tried
+                            self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+                            return page
+                        return self._success(page, lane, key, site, tried)
+            steps: list[tuple[Lane, str]] = self.steps(site)
             rendered: set[str] = set()
             needs_render = False
+            browsed = False
+            first = self.remembered(site, raw)
+            if first is not None and first[1] == "browser":
+                # A browser read this site last time: it goes first, and the ladder follows.
+                browsed = True
+                page = await self._try_browser(url, tried, deadline, remembered=True)
+                if page.ok:
+                    return self._browser_success(page, key, site, tried)
+            elif first is not None:
+                lane, tool = first
+                steps = [first] + [s for s in steps if s != first]
+                if tool == "render":
+                    rendered.add(lane.name)
             i = 0
             while i < len(steps):
                 lane, tool = steps[i]
@@ -119,39 +174,25 @@ class Fetcher:
                     page = Page(url, error=f"no answer in {cap:g} s")
                 # A redirect to a private address: refuse, and ask no other lane.
                 await check_landing(page.landed, self.cfg.allow_private_targets)
-                tried.append(f"{lane.name}/{tool}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
+                mark = " (worked last time)" if i == 1 and first is not None and (lane, tool) == first else ""
+                tried.append(f"{lane.name}/{tool}{mark}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
                 last = page
                 if page.ok:
-                    return self._success(page, lane, key, site, tried)
+                    return self._success(page, lane, key, site, tried, tool)
                 if page.reason == "pdf_scanned":
                     # Every tool would download the same page images: OCR them instead.
                     break
-                if page.reason == "needs_render":
+                if page.reason == "needs_render" or (mark and tool == "render"):
                     needs_render = True
                     if (tool == "crw" and lane.render and self.cfg.render_renderer and not raw
                             and lane.name not in rendered):
                         rendered.add(lane.name)
                         steps.insert(i, (lane, "render"))
-            if (last is not None and last.reason != "pdf_scanned" and needs_render and not raw
+            if (last is not None and last.reason != "pdf_scanned" and needs_render and not raw and not browsed
                     and self.cfg.camofox and self.cfg.render_renderer):
-                left = deadline - time.monotonic()
-                if left < 5:
-                    tried.append("camofox/browser: out of time")
-                else:
-                    try:
-                        page = await asyncio.wait_for(self._browser(url), left)
-                    except asyncio.TimeoutError:
-                        page = Page(url, error=f"no answer in {left:.0f} s")
-                    except TargetRefused:
-                        raise
-                    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-                        page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"))
-                    tried.append(f"camofox/browser: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
-                    if page.ok:
-                        page.tried = tried
-                        page.note = "rendered in the browser"
-                        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
-                        return page
+                page = await self._try_browser(url, tried, deadline)
+                if page.ok:
+                    return self._browser_success(page, key, site, tried)
         if last is None:
             return Page(url, error="no lane has a tool configured", tried=tried)
         if last.reason == "pdf_scanned":
@@ -161,11 +202,42 @@ class Fetcher:
             last.error = "no lane returned the page"
         return last
 
-    def _success(self, page: Page, lane: Lane, key, site: str, tried: list[str]) -> Page:
+    def _success(self, page: Page, lane: Lane, key, site: str, tried: list[str], tool: str = "") -> Page:
         page.tried = tried
         page.via = f"{lane.name}/{page.via}"
-        self._remember(site, lane.name)
+        if tool:
+            self._remember(site, lane.name, tool)
+        elif self.memory.get(site) != lane.name:
+            self._remember_lane(site, lane.name)
         self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        return page
+
+    def _browser_success(self, page: Page, key, site: str, tried: list[str]) -> Page:
+        page.tried = tried
+        page.note = page.note or "rendered in the browser"
+        self._remember(site, None, "browser")
+        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        return page
+
+    async def _try_browser(self, url: str, tried: list[str], deadline: float, remembered: bool = False) -> Page:
+        """camofox-browser's rendering of `url` within the fetch's deadline; the step is logged in `tried`."""
+        mark = " (worked last time)" if remembered else ""
+        left = deadline - time.monotonic()
+        if remembered:
+            # Leave the ladder half the time when the remembered browser fails.
+            left = left / 2
+        if left < 5:
+            tried.append(f"camofox/browser{mark}: out of time")
+            return Page(url, error="out of time")
+        try:
+            page = await asyncio.wait_for(self._browser(url), left)
+        except asyncio.TimeoutError:
+            page = Page(url, error=f"no answer in {left:.0f} s")
+        except TargetRefused:
+            raise
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"))
+        tried.append(f"camofox/browser{mark}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
         return page
 
     async def _discourse(self, url: str, site: str, deadline: float) -> tuple[Page, Lane] | None:
@@ -198,8 +270,168 @@ class Fetcher:
         more = len(pages) == sites.DISCOURSE_MAX_PAGES and count == sites.DISCOURSE_PAGE_SIZE
         page = Page(url, status=200, markdown=sites.discourse_markdown(url, pages, more), via=via,
                     title=sites.discourse_title(url),
-                    note=f"every post ({posts}{'+' if more else ''}), from Discourse's raw view")
+                    note=f"every post ({posts}{'+' if more else ''}), from Discourse's raw view", partial=more)
         return page, lane
+
+    # --- site routes: a site's own structured view, before the page itself -------------------
+
+    async def _lane_raw(self, url: str, site: str, deadline: float, tried: list[str], label: str,
+                        lanes: int = 9) -> tuple[Page, Lane] | None:
+        """`url` as sent, through the first `lanes` crws that answer it (remembered lane first)."""
+        for lane in [lane for lane in self.lanes_for(site) if lane.crw][:lanes]:
+            left = deadline - time.monotonic()
+            if left <= 1:
+                tried.append(f"{label}: out of time")
+                break
+            try:
+                page = await asyncio.wait_for(self._one(lane, "crw", url, True, site), min(left, self.cfg.crw_timeout))
+            except asyncio.TimeoutError:
+                page = Page(url, error=f"no answer in {min(left, self.cfg.crw_timeout):.0f} s")
+            await check_landing(page.landed, self.cfg.allow_private_targets)
+            if page.ok:
+                return page, lane
+            tried.append(f"{lane.name}/crw ({label}): {page.error or 'empty page'}"[:160])
+        return None
+
+    async def _stackexchange(self, url: str, site: str, deadline: float, tried: list[str]):
+        api_site, qid = stackexchange.site_param(url)
+        if not api_site:
+            return None
+        got = await self._lane_raw(stackexchange.question_api(api_site, qid), site, deadline, tried,
+                                   "Stack Exchange API")
+        question = stackexchange.items(got[0].raw or got[0].markdown) if got else None
+        if not got or not question:
+            if got:
+                tried.append("Stack Exchange API: no such question, reading the page")
+            return None
+        page, lane = got
+        answers: list[dict] = []
+        note = "the question and its answers by votes, from the Stack Exchange API"
+        if question[0].get("answer_count"):
+            more = await self._lane_raw(stackexchange.answers_api(api_site, qid), site, deadline, tried,
+                                        "Stack Exchange answers", lanes=1)
+            found = stackexchange.items(more[0].raw or more[0].markdown) if more else None
+            if found is None:
+                note = "the question from the Stack Exchange API; its answers could not be read"
+            answers = found or []
+        tried.append(f"{lane.name}/crw: ok (Stack Exchange API)")
+        out = Page(url, status=200, markdown=stackexchange.markdown(question[0], answers), via=page.via,
+                   title=html.unescape(str(question[0].get("title") or "")), note=note,
+                   partial=len(answers) < int(question[0].get("answer_count") or 0))
+        return out, lane
+
+    async def _youtube(self, url: str, site: str, deadline: float, tried: list[str]):
+        vid = youtube.video_id(url)
+        if not vid:
+            return None
+        got = await self._lane_raw(youtube.watch_url(vid), site, deadline, tried, "YouTube watch page")
+        player = youtube.player_response(got[0].raw) if got else {}
+        if not got or not player.get("videoDetails"):
+            tried.append("YouTube: no player response, reading the page")
+            return None
+        page, lane = got
+        found = youtube.tracks(player)
+        track = youtube.pick(found)
+        segs: list[tuple[float, str]] = []
+        why = "the video has no captions" if not found else ""
+        how = "lanes"
+        if track and (turl := youtube.track_url(track["url"])):
+            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1)
+            segs = youtube.segments(cap[0].raw or cap[0].markdown) if cap else []
+            if not segs:
+                why = "YouTube sent the caption track empty"
+        if track and not segs and self.cfg.camofox and deadline - time.monotonic() > 10:
+            try:
+                b_track, b_segs, b_why = await asyncio.wait_for(self._youtube_browser(vid),
+                                                                deadline - time.monotonic() - 2)
+            except asyncio.TimeoutError:
+                b_track, b_segs, b_why = None, [], "the browser ran out of time"
+            except TargetRefused:
+                raise
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                b_track, b_segs, b_why = None, [], _scrub(f"the browser failed ({type(exc).__name__})")
+            tried.append(f"camofox/youtube: {'ok' if b_segs else b_why}"[:160])
+            if b_segs:
+                track, segs, how = b_track, b_segs, "browser"
+            else:
+                why = f"{why}; {b_why}" if why else b_why
+        tried.append(f"{lane.name}/crw: ok (YouTube player response{', transcript' if segs else ''})")
+        title = str((player.get("videoDetails") or {}).get("title") or "")
+        note = ("description and transcript" + (" (captions read in the browser)" if how == "browser" else "")
+                if segs else f"description only: {why}")
+        return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=page.via,
+                    title=title, note=note, partial=not segs), lane
+
+    async def _youtube_browser(self, vid: str):
+        """(track, segments, why not) from YouTube's player API asked inside the watch page."""
+        cam = self.camofox()
+        try:
+            tab = await cam.open(youtube.watch_url(vid), "youtube")
+            try:
+                res = await cam.evaluate(tab, youtube.browser_tracks_js(vid), 20000)
+                if not isinstance(res, dict) or res.get("error"):
+                    why = str(res.get("error") if isinstance(res, dict) else "no answer")[:120]
+                    return None, [], f"YouTube's player API failed in the browser ({why})"
+                found = youtube.browser_tracks(res.get("tracks"))
+                track = youtube.pick(found)
+                if not track or not youtube.track_url(track["url"]):
+                    status = str(res.get("status") or res.get("http") or "")[:40]
+                    return None, [], f"YouTube's player API listed no captions ({status})"
+                body = await cam.evaluate(tab, youtube.browser_track_js(track["url"]), 20000)
+                text = body.get("body") if isinstance(body, dict) else ""
+                segs = youtube.segments(text if isinstance(text, str) else "")
+                return track, segs, "" if segs else "YouTube sent the caption track empty in the browser too"
+            finally:
+                await asyncio.shield(cam._close_quietly(tab))
+        finally:
+            await asyncio.shield(cam.drop_session())
+
+    async def _reddit(self, url: str, site: str, deadline: float, tried: list[str]):
+        thread = reddit.thread_url(url)
+        if not thread or not self.cfg.camofox:
+            return None
+        left = deadline - time.monotonic() - 2
+        try:
+            page = await asyncio.wait_for(self._reddit_browser(url, thread, deadline), max(1.0, left))
+        except asyncio.TimeoutError:
+            page = Page(url, error="out of time")
+        except TargetRefused:
+            raise
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"))
+        tried.append(f"camofox/reddit: {'ok' if page.ok else page.error}"[:160])
+        return (page, None) if page.ok else None
+
+    async def _reddit_browser(self, url: str, thread: str, deadline: float) -> Page:
+        cam = self.camofox()
+        try:
+            tab = await cam.open(thread, "reddit")
+            try:
+                snap, landed = await cam.snapshot_all(tab, pages=8)
+                if landed.startswith(("http://", "https://")):
+                    await check_landing(landed, self.cfg.allow_private_targets)
+                for _ in range(reddit.MAX_EXPAND):
+                    buttons = reddit.more_buttons(snap)
+                    if not buttons or deadline - time.monotonic() < 15:
+                        break
+                    try:
+                        await cam.act(tab, "click", ref=buttons[0][1])
+                        after, _ = await cam.snapshot_all(tab, pages=8)
+                    except httpx.HTTPError:
+                        break
+                    if after == snap:
+                        break
+                    snap = after
+            finally:
+                await asyncio.shield(cam._close_quietly(tab))
+        finally:
+            await asyncio.shield(cam.drop_session())
+        t = reddit.parse(snap)
+        if not t.title:
+            return Page(url, error="the page did not render as a Reddit thread")
+        served = f"served {t.count()}" + (f" of {t.total}" if t.total else "")
+        return Page(url, status=200, markdown=reddit.markdown(t, thread), via="camofox/reddit", title=t.title,
+                    landed=landed, note=f"comment tree from the rendered thread ({served})", partial=t.partial())
 
     def camofox(self) -> Camofox:
         """A camofox-browser client with a browser context of its own: cookies a site sets during
@@ -261,7 +493,7 @@ class Fetcher:
         note = f"no text layer, OCR'd ({done} of {total} pages)"
         tried.append(f"ocr: {note}")
         page = Page(url, status=200, markdown=text, content_type="application/pdf", via="camofox/ocr",
-                    tried=tried, note=note)
+                    tried=tried, note=note, partial=done < total)
         self.cache.put(key, page, self.cfg.fetch_cache_ttl)
         return page
 

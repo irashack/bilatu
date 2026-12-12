@@ -74,6 +74,9 @@ class Page:
     reason: str = ""
     # What was done to get the text, for the caller ("no text layer, OCR'd (9 of 9 pages)").
     note: str = ""
+    # Bilatu read part of the content only (comments it did not open, OCR pages it did not
+    # reach): a phrase not found in it is unverified, not absent.
+    partial: bool = False
 
     @property
     def ok(self) -> bool:

@@ -31,8 +31,10 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 
 - **Lanes.** A lane is one way out: a crw and/or a trawl whose traffic leaves through one exit,
   such as a VPN sidecar, or any HTTP or SOCKS proxy (a Molebridge proxy, gluetun's, anyone's).
-  When one lane is refused, Bilatu tries the next, and it remembers per site which lane got
-  through, so later requests go there first. Every lane's fast crw is tried before any slow
+  When one lane is refused, Bilatu tries the next, and it remembers per site which lane and
+  which tool got through (crw, crw pinned to a browser, trawl, or camofox-browser), so later
+  requests start with that step and fall back to the whole ladder when it fails: a site only
+  trawl reads doesn't wait out every crw again. Every lane's fast crw is tried before any slow
   trawl (`ladder = "crw-first"`), and each step has its own time cap (`crw_timeout`,
   `trawl_timeout`), so one slow browser can't keep the other lanes from their turn.
 - **A Molebridge proxy picks the place.** For a lane through a Molebridge proxy, `location`
@@ -53,7 +55,18 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   replies by script, so a plain read gets the first post; Bilatu first asks the forum's own raw
   view (`/raw/<id>`, 100 posts a page, up to 500) through the site's first crw and returns every
   post as a section headed by its number, author and time. When that view doesn't answer as
-  Discourse's, the page itself is fetched as usual. The idea of per-site routes comes from
+  Discourse's, the page itself is fetched as usual. A YouTube video (watch, youtu.be, shorts,
+  live, embed) comes back with its channel, length, full description and transcript, with a
+  timestamp every 30 seconds or so: the caption track the watch page lists (English written by
+  people first, then English auto-captions, then any), fetched through the lanes, or through
+  YouTube's player API inside camofox-browser when YouTube sends that track empty. A Reddit
+  thread is read in camofox-browser (Reddit refuses its JSON from VPN exits) and returned as a
+  comment tree with each comment's author, age and points where shown, after opening a few of
+  the largest "more replies" buttons, with a "served N of M" line. A Stack Exchange question
+  (Stack Overflow, Super User, Server Fault, Ask Ubuntu, `*.stackexchange.com`) comes from the
+  keyless Stack Exchange API: the question, then up to 30 answers by votes, each with its author
+  and score and whether it was accepted. When a route fails, the page itself is fetched as
+  usual. The idea of per-site routes comes from
   [donsetch](https://github.com/dondai44423/donsetch)'s domain adapters; no code is taken from it.
 - **Cookie banners and app shells aren't pages.** A consent manager's banner and preference panel
   (OneTrust, Cookiebot, Didomi and the like) and its CSS are cut from what a fetch returns. When
@@ -199,7 +212,7 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 | Tool | Does |
 |---|---|
 | `search(query, limit, fresh)` | Results with title, URL, snippet and engines |
-| `fetch(url, fresh, max_chars, query)` | The page as markdown (or the sections that answer `query`), or why every lane refused it |
+| `fetch(url, fresh, max_chars, query, toc, section, must_contain)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, or a phrase check), or why every lane refused it |
 | `crawl(url, limit, depth)` / `map_site(url)` | Several pages of a site / its links |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_screenshot`, `browse_close` | A real browser tab |
 
@@ -220,6 +233,24 @@ and `max_chars` (for example, `8000`) to receive matching sections in page order
 With just a character limit, Bilatu keeps the start and end of the page. Firecrawl-compatible
 `POST /v1/scrape` and `/v2/scrape` accept the same options in JSON as `query` and `maxChars`
 (`max_chars` also works). The response includes an `excerpt` field describing the selection.
+
+Three more ways to read less (MCP `fetch` and `GET /v1/fetch`):
+
+- `toc` (`toc=1` in REST) lists the page's headings, each with a section id (`s1`, `s2`, …; `s0`
+  is the text before the first heading), its level and its size in characters.
+- `section` returns one section by id, or by its heading's text, with its subsections
+  (clipped to `max_chars`, start and end kept).
+- `must_contain` takes up to 8 phrases (REST: repeat `must_contain=`). Each comes back with a
+  `status`, its `count`, the `sections` it is in and up to three `excerpts`. A phrase not found is
+  `absent` when Bilatu read the whole page and `unverified` when it read part of it (`partial`:
+  Reddit replies it did not open, OCR pages it did not reach, answers past the first 30). Phrases
+  match literally, ignoring case and runs of whitespace; they are not regular expressions, so a
+  caller's pattern can't tie up the server. Asked alone, `must_contain` returns only the
+  findings; add `query`, `section` or `max_chars` to get text too.
+
+GitHub's "You signed in with another tab or window" session banners and signed-out comment
+controls are cut from fetched pages. The ideas for these views come from donsetch; no code is
+taken from it.
 
 Tavily-compatible (for apps and agent frameworks that already speak Tavily: LibreChat,
 LangChain, Open WebUI, the `tavily-python` and `@tavily/core` clients and the like). Set the
@@ -309,7 +340,7 @@ fetch_deadline = 90            # seconds one fetch may take in all; then a refus
 ladder = "crw-first"           # every lane's crw, then every lane's trawl ("lane-first": lane by lane)
 crw_timeout = 40               # seconds one step may take before the next step's turn
 trawl_timeout = 45
-state_file = "/data/state.json"   # per-site lane memory
+state_file = "/data/state.json"   # per-site lane and tool memory
 tokens_file = "/run/secrets/bilatu-tokens"   # name:token lines
 min_content_chars = 64         # fewer readable characters than this: an empty page
 rerank = true                  # the local reranker (default off)
