@@ -369,3 +369,48 @@ def test_rest_fetch_views(tmp_path, monkeypatch):
         many = client.get("/v1/fetch", params=[("url", url)] + [("must_contain", str(i)) for i in range(9)])
         assert many.status_code == 400
         assert client.get("/v1/fetch", params={"url": url}).json()["markdown"].strip() == DOC.strip()
+
+
+# --- 0.15.1: from the live check -----------------------------------------------------------------
+
+def test_reddit_tree_survives_a_cut():
+    """max_chars without a query keeps the first threads, not the post alone."""
+    from bilatu.excerpt import head_tail
+    t = reddit.parse((FIXTURES / "reddit-thread.snapshot").read_text())
+    md = reddit.markdown(t, "https://www.reddit.com/r/selfhosted/comments/1m208d8/")
+    cut = head_tail(md, 1500)
+    assert "## Comments" in cut and "**CTRLShiftBoost**" in cut
+
+
+def test_youtube_auto_label_once():
+    asr = {"url": "", "lang": "en", "name": "English (auto-generated)", "asr": True}
+    md = youtube.markdown(PLAYER, asr, [(0.0, "hi")], "")
+    assert "## Transcript (English (auto-generated))" in md
+    named = youtube.markdown(PLAYER, dict(asr, name="English"), [(0.0, "hi")], "")
+    assert "## Transcript (English, auto-generated)" in named
+
+
+def test_stackexchange_headings_sit_under_the_answer():
+    answer = {"body": "<h2>Iterables</h2><p>x</p><pre><code># not a heading\n</code></pre><h1>Top</h1>",
+              "score": 1, "owner": {"display_name": "a"}}
+    md = stackexchange.markdown(QUESTION["items"][0], [answer])
+    assert "#### Iterables" in md and "### Top" in md and "## Answer by a (score 1)" in md
+    assert "# not a heading" in md and "### not a heading" not in md
+
+
+async def test_mcp_section_with_query(monkeypatch):
+    from bilatu import server
+    from bilatu.backends import Page
+    mcp, state = server.build(cfg())
+    long = "# Doc\n\n## Big\n\n" + "\n\n".join(f"Para {i} " + "filler " * 30 for i in range(30)) + \
+        "\n\nThe quartz answer.\n\n## Other\nx\n"
+    page = Page("https://example.org/doc", markdown=long, status=200)
+
+    async def read(url, fresh=False):
+        return page
+
+    monkeypatch.setattr(state.fetcher, "fetch", read)
+    out = json.loads((await mcp.call_tool("fetch", {"url": page.url, "section": "Big", "query": "quartz",
+                                                    "max_chars": 800})).content[0].text)
+    assert out["excerpt"]["mode"] == "query" and "Para 25" in out["markdown"] and "Para 3 " not in out["markdown"]
+    assert out["section"]["heading"] == "Big"
