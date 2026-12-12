@@ -233,7 +233,12 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                 return out
             body, info = found
             limit = min(max_chars or cfg.max_chars, cfg.max_chars)
-            out.update(markdown=head_tail(body, limit), section={**info, "chars_total": len(body)})
+            if query:
+                text, excerpt_info = excerpt(body, query, limit)
+                out.update(markdown=text, excerpt=excerpt_info)
+            else:
+                out["markdown"] = head_tail(body, limit)
+            out["section"] = {**info, "chars_total": len(body)}
             return out
         if query or max_chars is not None:
             out.update(excerpt_fields(page, query, max_chars))

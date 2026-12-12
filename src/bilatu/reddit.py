@@ -207,7 +207,11 @@ def markdown(t: Thread, url: str) -> str:
         if c.more:
             out.append(f"{pad}  - [{c.more} more repl{'y' if c.more == 1 else 'ies'} not loaded]")
 
-    for c in t.comments:
+    for n, c in enumerate(t.comments):
+        if n:
+            # A blank line between top-level threads: a cut (max_chars without a query) can then
+            # keep the first threads instead of dropping the whole tree.
+            out.append("")
         emit(c, 0)
     rest = t.unopened()
     out += ["", f"[Served {served} comments{f' of {t.total}' if t.total else ''}; "

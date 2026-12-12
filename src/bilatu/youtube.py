@@ -183,7 +183,9 @@ def markdown(player: dict, track: dict | None, segs: list[tuple[float, str]], wh
     if segs and track:
         kind = "auto-generated" if track["asr"] else "captions"
         label = track["name"] or track["lang"]
-        out += [f"## Transcript ({label}, {kind})", "", transcript(segs), ""]
+        # YouTube names an auto-caption track "English (auto-generated)" already.
+        heading = label if kind in label.lower() else f"{label}, {kind}"
+        out += [f"## Transcript ({heading})", "", transcript(segs), ""]
     else:
         out += ["## Transcript", "", f"[No transcript: {why}]", ""]
     return "\n".join(out).strip() + "\n"
