@@ -71,12 +71,16 @@ def _yahoo_target(href: str) -> str:
     return unquote(m.group(1)) if m and "yahoo.com" in (urlsplit(href).hostname or "") else href
 
 
-_YAHOO_RESULT = re.compile(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\balgo\b[^"']*["'][^>]*>""", re.I)
+# "algo" as a whole class name: inside a result, newer markup has a favicon div with class
+# algo-favicon, and \b matches at the hyphen, which would split every result in two.
+_YAHOO_RESULT = re.compile(
+    r"""<div\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?algo(?=["'\s])[^"']*["'][^>]*>""", re.I)
 
 
 def parse_yahoo(page: str) -> list[dict]:
-    """search.yahoo.com/search: each organic result is a div with class algo; in it, the title
-    link (an aria-label, or the text of its h3), and the snippet in a div with class compText.
+    """search.yahoo.com/search: each organic result is a div with class algo (the class name
+    itself, not algo-sr or algo-favicon); in it, the title link (an aria-label, or the text of its
+    h3), and the snippet in a div with class compText. Sitelinks under a result are not rows.
     Ads live in other blocks and point at Yahoo or Bing click URLs."""
     rows: list[dict] = []
     starts = [m.start() for m in _YAHOO_RESULT.finditer(page)] + [len(page)]

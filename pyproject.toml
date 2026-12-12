@@ -1,6 +1,6 @@
 [project]
 name = "bilatu"
-version = "0.14.0"
+version = "0.14.1"
 description = "Self-hosted search, fetch and browse for agents and apps: one REST and MCP server over VPN exits"
 readme = "README.md"
 license = "MIT"
