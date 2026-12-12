@@ -15,6 +15,7 @@ from test_bilatu import cfg, make_client, transport
 
 FIX = Path(__file__).parent / "fixtures" / "engines"
 DDG, YAHOO = (FIX / "duckduckgo.html").read_text(), (FIX / "yahoo.html").read_text()
+YAHOO_FAVICON = (FIX / "yahoo-favicon.html").read_text()
 
 
 def test_parse_duckduckgo():
@@ -33,6 +34,21 @@ def test_parse_yahoo():
          "snippet": "This site is operated by the Linux Kernel Organization, Inc.", "engines": ["yahoo"]},
         {"title": "Linux kernel - Wikipedia", "url": "https://en.wikipedia.org/wiki/Linux_kernel",
          "snippet": "The Linux kernel is a free and open-source Unix-like kernel.", "engines": ["yahoo"]}]
+
+
+def test_parse_yahoo_favicon_variant():
+    """Newer markup puts a div with class algo-favicon inside each result's title link: a result
+    is the class algo itself, so the favicon neither starts a row nor cuts one short (#18), and a
+    rich result's sitelinks are not rows of their own."""
+    rows = parse_yahoo(YAHOO_FAVICON)
+    assert rows == [
+        {"title": "The Linux Kernel Archives", "url": "https://www.kernel.org/",
+         "snippet": "6 days ago · This site is operated by the Linux Kernel Organization, a 501 (c)3 nonprofit "
+                    "corporation, with support from the following sponsors.", "engines": ["yahoo"]},
+        {"title": "Linux kernel - Wikipedia", "url": "https://en.wikipedia.org/wiki/Linux_kernel",
+         "snippet": "The Linux kernel is a free and open-source Unix-like kernel.", "engines": ["yahoo"]},
+        {"title": "torvalds/linux: Linux kernel source tree - GitHub", "url": "https://github.com/torvalds/linux",
+         "snippet": "Linux kernel source tree.", "engines": ["yahoo"]}]
 
 
 def test_no_results_pages_parse_to_nothing():
