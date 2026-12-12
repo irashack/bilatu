@@ -1,4 +1,4 @@
-"""Site routes (homelab-ops #6608-#6610): YouTube transcripts, Reddit comment trees, Stack
+"""Site routes: YouTube transcripts, Reddit comment trees, Stack
 Exchange questions, and the views toc / section / must_contain."""
 import json
 from pathlib import Path

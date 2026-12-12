@@ -1,7 +1,7 @@
 """YouTube videos: the title, channel, length, full description and the transcript.
 
-A plain fetch of a watch page reads the meta description only (174 characters for a music video,
-homelab-ops #6608). The page's HTML carries the player response (ytInitialPlayerResponse): the
+A plain fetch of a watch page reads the meta description only (174 characters for a music
+video). The page's HTML carries the player response (ytInitialPlayerResponse): the
 full description and the caption tracks, each with a timedtext URL. Bilatu fetches the watch page
 through the lanes, then the chosen track. When YouTube answers that track empty (its web tracks
 can ask for a proof-of-origin token), the video is opened in camofox-browser and the track list

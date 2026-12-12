@@ -155,7 +155,7 @@ def strip_consent(markdown: str) -> str:
 
 
 # GitHub's page chrome: the session banners every page carries, and the per-comment controls a
-# signed-out reader sees (homelab-ops #6610: a discussion's markdown opens with three banners).
+# signed-out reader sees (a discussion's markdown opens with three banners).
 GITHUB_SESSION = re.compile(
     r"(?:You (?:signed in with|signed out in|switched accounts on) another tab or window\. "
     r"\[?Reload\]?(?:\([^)]*\))? to refresh your session\.\s*)+(?:Dismiss alert)?[ \t]*")

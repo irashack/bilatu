@@ -84,7 +84,7 @@ async def test_trawl_then_next_lane_and_memory(tmp_path):
 
 
 async def test_remembered_step_goes_first(tmp_path):
-    """A site only trawl reads: the repeat fetch starts at trawl, not at every lane's crw (#6607)."""
+    """A site only trawl reads: the repeat fetch starts at trawl, not at every lane's crw."""
     calls = []
     routes = {("pia-crw", "/v1/scrape"): crw_blocked, ("nord-crw", "/v1/scrape"): crw_blocked,
               ("pia-trawl", "/scrape"): trawl_ok}

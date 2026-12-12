@@ -2,7 +2,7 @@
 each with its author, score and whether it was accepted.
 
 A question page fetched as HTML is mostly site chrome (118,495 characters for one Stack Overflow
-question, opening with "Collectives on Stack Overflow"; homelab-ops #6610). api.stackexchange.com
+question, opening with "Collectives on Stack Overflow"). api.stackexchange.com
 needs no key for this (300 requests a day per address) and answers through the lanes.
 
 The idea of a Stack Exchange adapter comes from donsetch (github.com/dondai44423/donsetch,

@@ -2,7 +2,7 @@
 under its parent, with a "served N of M" line.
 
 Reddit refuses its `.json` endpoints and its shreddit partials from our VPN exits (a 403, and a
-"blocked by network security" page in the browser; homelab-ops #6609), and a plain fetch reads
+"blocked by network security" page in the browser), and a plain fetch reads
 the post and a few comments only, because the rest load by script. The thread does render in
 camofox-browser, whose accessibility snapshot marks every comment as an article ("Comment from
 <author> <age>", "Comment thread level <n>: Reply from <author> <age>"), so the tree is read from
