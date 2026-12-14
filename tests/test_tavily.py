@@ -218,3 +218,49 @@ def test_prefer_does_not_reorder_the_cached_results(app):
         assert prefer("pinterest.com")[0] == "https://pinterest.com/h"      # from the cache
         assert prefer("hedgehogs.example") == ["https://www.hedgehogs.example/diet",
                                                "https://en.wikipedia.org/wiki/Hedgehog", "https://pinterest.com/h"]
+
+
+def test_crawl_holds_the_landing_page_to_the_host_filter(tmp_path, monkeypatch):
+    long = "words of a docs page " * 20
+
+    def status(req):
+        return httpx.Response(200, json={"status": "completed", "data": [
+            {"metadata": {"sourceURL": "https://docs.example/go", "url": "https://other.example/content"},
+             "markdown": "# Elsewhere\n\n" + long},
+            {"metadata": {"sourceURL": "https://docs.example/guide"}, "markdown": "# Guide\n\n" + long}]})
+    routes = {**ROUTES, ("pia-crw", "/v1/crawl/job1"): status}
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **kw: real(transport=transport(routes, []), **{k: v for k, v in kw.items() if k != "transport"}))
+    with TestClient(server.asgi_app(cfg())) as client:
+        for body in ({"allow_external": False}, {"select_domains": ["docs.example"]}):
+            r = client.post("/crawl", json={"url": "https://docs.example/", **body})
+            assert [row["url"] for row in r.json()["results"]] == ["https://docs.example/guide"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/extract", {"urls": ["https://e.example/"], "timeout": "abc"}),
+    ("/map", {"url": "https://docs.example/", "timeout": "soon"}),
+    ("/map", {"url": "https://docs.example/", "timeout": -5}),
+    ("/search", {"query": "hedgehogs", "include_raw_content": True, "fetch_timeout": "x"}),
+])
+def test_bad_timeouts_are_400s(app, path, body):
+    with TestClient(app) as client:
+        r = client.post(path, json=body, headers={"Authorization": "Bearer tvly-bilatu-123"})
+    assert r.status_code == 400 and "seconds" in r.text
+
+
+def test_map_answers_within_its_timeout_when_crw_and_the_page_hang(tmp_path, monkeypatch):
+    import asyncio
+
+    async def hang(req):
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+    routes = {**ROUTES, ("pia-crw", "/v1/map"): hang, ("pia-crw", "/v1/scrape"): hang}
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **kw: real(transport=transport(routes, []), **{k: v for k, v in kw.items() if k != "transport"}))
+    with TestClient(server.asgi_app(cfg(lanes=cfg().lanes[:1]))) as client:
+        started = time.monotonic()
+        r = client.post("/map", json={"url": "https://docs.example/", "timeout": 3})
+    assert time.monotonic() - started < 6 and r.status_code >= 400

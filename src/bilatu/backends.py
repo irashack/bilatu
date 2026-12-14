@@ -377,7 +377,9 @@ class Crw:
                     status = str(s["status"]) if done else "timeout"
                     break
                 await asyncio.sleep(2)
-        except asyncio.CancelledError:
+        except BaseException:
+            # Cancelled, or polling failed (an error answer, a body of the wrong shape): crw's
+            # job would otherwise go on crawling with nobody to read it.
             await asyncio.shield(self._cancel(job))
             raise
         if status == "timeout":
