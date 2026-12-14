@@ -80,6 +80,8 @@ class State:
         """The client name a token belongs to, or None. With no tokens configured, anyone."""
         if not self.tokens:
             return "anonymous"
+        if not token:
+            return None
         for known, name in self.tokens.items():
             # Bytes: compare_digest refuses a str with non-ASCII characters (a 500, not a 401).
             if hmac.compare_digest(token.encode(), known.encode()):
@@ -173,14 +175,23 @@ def browser_user(ctx: Context | None) -> str | None:
 
 
 def _load_tokens(path: str | None) -> dict[str, str]:
+    """name:token lines. Fails closed: a line that is not `name:token` with both parts non-empty,
+    or a token listed twice, stops the server from starting, since an empty token would match a
+    request that sends none. Errors name the line number, never its content."""
     if not path:
         return {}
-    tokens = {}
-    for line in Path(path).read_text().splitlines():
+    tokens: dict[str, str] = {}
+    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
         line = line.strip()
-        if line and not line.startswith("#") and ":" in line:
-            name, token = line.split(":", 1)
-            tokens[token.strip()] = name.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, token = line.partition(":")
+        name, token = name.strip(), token.strip()
+        if not sep or not name or not token:
+            raise ValueError(f"bilatu: tokens_file line {number} is not name:token with a non-empty name and token")
+        if token in tokens:
+            raise ValueError(f"bilatu: tokens_file line {number} repeats a token")
+        tokens[token] = name
     if not tokens:
         raise ValueError("bilatu: tokens_file holds no name:token lines")
     return tokens
@@ -513,7 +524,8 @@ class TokenAuth:
             return await self.app(scope, receive, send)
         header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
         token = token_from(header)
-        if not any(hmac.compare_digest(token.encode(), t.encode()) for t in self.tokens):
+        # An empty token never authenticates (_load_tokens refuses one; this holds regardless).
+        if not token or not any(hmac.compare_digest(token.encode(), t.encode()) for t in self.tokens):
             # `success` is for Firecrawl's clients, which read it beside `error`.
             resp = JSONResponse({"success": False, "error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="bilatu"'})

@@ -129,7 +129,9 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   (DNS rebinding) is not caught here: keep the exits' own private addresses unreachable from
   their lanes. Proxy passwords are read from files, and errors drop the URLs and `host:port` of the backends and proxies. Clients authenticate
   with tokens; with no `tokens_file`, everything is open, so set one on any address others can
-  reach. Each token gets its own browser context (cookies and sign-ins) for the `browse_*` tools.
+  reach. A token file with an empty token, a line that is not `name:token` or a repeated token
+  stops Bilatu from starting, and so does an empty proxy password, proxy URL or camofox key file.
+  Each token gets its own browser context (cookies and sign-ins) for the `browse_*` tools.
   Callers' path patterns get half a second of matching per request; a pattern that runs out of
   time matches nothing.
 - **One interface.** The MCP tools and the REST API share one cache and the same backends. MCP

@@ -60,11 +60,13 @@ class Lane:
         its HTTP CONNECT form at the same address (http://); a Molebridge proxy serves both on one
         port. A SOCKS-only proxy that wants a password needs an HTTP proxy for trawl instead."""
         if self.trawl_proxy_file:
-            return Path(self.trawl_proxy_file).read_text().strip() or None
+            # Never None here: that would send the request without the lane's proxy.
+            return read_secret(self.trawl_proxy_file, f"lane {self.name!r} trawl_proxy_file")
         if not self.proxy:
             return None
         parts = urlsplit(self.proxy)
-        password = Path(self.proxy_password_file).read_text().strip() if self.proxy_password_file else ""
+        password = (read_secret(self.proxy_password_file, f"lane {self.name!r} proxy_password_file")
+                    if self.proxy_password_file else "")
         user = unquote(parts.username) if parts.username else ""
         if not user and (self.location or self.session_per_site or password):
             user = self.location or "any"
@@ -149,7 +151,19 @@ class Config:
     def camofox_key(self) -> str | None:
         if not self.camofox_key_file:
             return None
-        return Path(self.camofox_key_file).read_text().strip() or None
+        return read_secret(self.camofox_key_file, "camofox_key_file")
+
+
+def read_secret(path: str, what: str) -> str:
+    """A secret file's content, stripped. An empty or blank file is an error, not "no secret":
+    a configured secret that silently turned into none would fail open."""
+    try:
+        value = Path(path).read_text().strip()
+    except OSError as exc:
+        raise ValueError(f"bilatu: {what} cannot be read ({type(exc).__name__})") from None
+    if not value:
+        raise ValueError(f"bilatu: {what} is empty")
+    return value
 
 
 def load(path: str | os.PathLike | None = None) -> Config:
@@ -181,4 +195,13 @@ def load(path: str | os.PathLike | None = None) -> Config:
     unknown = set(data) - known
     if unknown:
         raise ValueError(f"bilatu: unknown config keys: {', '.join(sorted(unknown))}")
-    return Config(lanes=lanes, **data)
+    config = Config(lanes=lanes, **data)
+    # Secret files are read again on each use (so they can rotate). An empty one stops the server
+    # now; a missing one (not mounted yet) fails each use until it appears, never open.
+    secrets = [("camofox_key_file", config.camofox_key_file)] + [
+        (f"lane {lane.name!r} {name}", getattr(lane, name))
+        for lane in lanes for name in ("proxy_password_file", "trawl_proxy_file")]
+    for what, secret in secrets:
+        if secret and Path(secret).exists():
+            read_secret(secret, what)
+    return config
