@@ -249,7 +249,7 @@ services:
   # here loads, reaches its port. crw and Bilatu send the key.
   camofox:
     <<: *in-exit-a
-    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.1}"
+    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.2}"
     build: {context: ./camofox, dockerfile: Containerfile}
     container_name: "${COMPOSE_PROJECT_NAME:-bilatu}-camofox"
     read_only: false

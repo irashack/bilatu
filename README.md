@@ -423,7 +423,9 @@ camofox-browser 2.5.0 asks for its API key only on the routes that change someth
 includes every process in its network namespace, and any page its browser loads (through a
 redirect, or a name rebound to 127.0.0.1). The `camofox` workflow
 (`.github/workflows/camofox.yml`) builds `bilatu-camofox`: upstream's image plus a preload
-([`deploy/camofox`](deploy/camofox)) that asks for the key on every route but `GET /health`.
+([`deploy/camofox`](deploy/camofox)) that asks for the key on every route but `GET /health`,
+and one that keeps query strings and fragments out of its log (camofox-browser logs each new
+tab's full URL, so a search page's query would land in your logs).
 Run it with `CAMOFOX_AUTH_MODE=required` and `CAMOFOX_API_KEY`, and give the same key to
 Bilatu (`camofox_key_file`) and to crw's Camoufox tier (`api_key` under
 `[renderer.camoufox]`, or `CRW_RENDERER__CAMOUFOX__API_KEY`, crw 0.52 or later).

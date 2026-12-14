@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Scanned PDF through Camoufox
+      - name: Scanned PDF and quiet logs through Camoufox
         run: |
           set -eu
           work=$(mktemp -d)
@@ -114,3 +114,15 @@ jobs:
             -e BILATU_LIVE_FILES=http://pdfhost:8000 "$py" \
             sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng >/dev/null && cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q -rA -s tests/test_camofox_live.py' \
             || { docker logs camofox 2>&1 | tail -60; docker logs pdfhost 2>&1 | tail -20; exit 1; }
+          # No query strings in camofox-browser's log. The preload's own tests, with the image's node, then the log of the tabs opened above:
+          # test_tab_with_a_query_string_in_camoufox opened page.html with a marker in its query
+          # string and fragment.
+          docker run --rm --entrypoint node -v "$PWD/deploy/camofox:/t:ro" bilatu-camofox:live --test /t/quiet-urls.test.cjs
+          docker logs camofox > "$work/camofox.log" 2>&1
+          grep -q 'bilatu-quiet-urls. log lines carry no query strings' "$work/camofox.log" \
+            || { tail -40 "$work/camofox.log"; echo "the quiet-urls preload did not wrap camofox-browser's log()" >&2; exit 1; }
+          grep '"tab created"' "$work/camofox.log" | grep -q '/page.html"' \
+            || { grep '"tab created"' "$work/camofox.log" | tail; echo "no tab created line for page.html" >&2; exit 1; }
+          if grep -n 'bilatu-search-text-marker' "$work/camofox.log"; then
+            echo "camofox-browser logged a query string or fragment" >&2; exit 1
+          fi

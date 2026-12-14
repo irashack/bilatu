@@ -133,7 +133,7 @@ services:
   # (deploy/camofox); crw and Bilatu send it.
   camofox:
     <<: *in-gluetun
-    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.1}"
+    image: "${CAMOFOX_IMAGE:-bilatu-camofox:2.5.0-bilatu.2}"
     build: {context: ./camofox, dockerfile: Containerfile}
     container_name: "${COMPOSE_PROJECT_NAME:-bilatu-gluetun}-camofox"
     read_only: false
