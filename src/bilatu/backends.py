@@ -530,11 +530,25 @@ class Camofox:
 
     async def snapshot(self, tab: str, offset: int = 0) -> tuple[str, str]:
         """The tab's snapshot and the URL it is on."""
+        info = await self.snapshot_info(tab, offset)
+        return info["snapshot"], info["url"]
+
+    async def snapshot_info(self, tab: str, offset: int = 0) -> dict:
+        """One window of the tab's snapshot: `snapshot`, the `url` it is on, its `title` when the
+        backend gives one, and `has_more` with `next_offset` when the snapshot goes on."""
         r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
                                   params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
         r.raise_for_status()
         d = r.json()
-        return str(d.get("snapshot") or d.get("tree") or d), str(d.get("url") or "")
+        if not isinstance(d, dict):
+            raise ValueError("camofox-browser's snapshot is not an object")
+        nxt = d.get("nextOffset")
+        has_more = bool(d.get("hasMore")) and isinstance(nxt, int) and nxt > offset
+        info = {"snapshot": str(d.get("snapshot") or d.get("tree") or ""), "url": str(d.get("url") or ""),
+                "title": str(d.get("title") or ""), "has_more": has_more}
+        if has_more:
+            info["next_offset"] = nxt
+        return info
 
     async def act(self, tab: str, action: str, **kw) -> None:
         paths = {"click": "click", "type": "type", "press": "press", "scroll": "scroll",
@@ -554,8 +568,10 @@ class Camofox:
         return r.content
 
     async def close(self, tab: str) -> None:
-        await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.user},
-                                  headers=self.headers, timeout=30)
+        """Close a tab; raises httpx.HTTPStatusError when camofox-browser says it did not."""
+        r = await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.user},
+                                      headers=self.headers, timeout=30)
+        r.raise_for_status()
 
     async def evaluate(self, tab: str, expression: str, timeout_ms: int = 30000):
         d = await self._post(f"/tabs/{tab}/evaluate", {"expression": expression, "timeout": timeout_ms},
