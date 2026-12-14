@@ -27,9 +27,18 @@ def site_of(url: str) -> str:
 
 async def check_target(url: str, allow_private: bool = False) -> str:
     """Return the normalized URL or raise TargetRefused."""
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit(url.strip())
+        parts.port                      # a bad port raises here, not later in a backend
+    except ValueError as exc:           # a malformed [IPv6] host, or a port that is not a number
+        raise TargetRefused("not a valid URL") from exc
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise TargetRefused("only http and https URLs with a host are fetched")
+    if "\\" in parts.netloc:
+        # Browsers and the backends (WHATWG URL parsers) read a backslash as "/", so they see a
+        # different host than Python does: http://127.0.0.1\@example.com/ is example.com here and
+        # 127.0.0.1 there. Refuse it rather than vouch for a host the backend will not use.
+        raise TargetRefused("a backslash in the host part of a URL is not fetched")
     if allow_private:
         return parts.geturl()
     host = parts.hostname

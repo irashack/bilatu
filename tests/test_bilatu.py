@@ -599,3 +599,41 @@ def test_empty_camofox_key_fails_closed(tmp_path):
                     '[[lanes]]\nname = "a"\ncrw = "http://crw:3000"\n')
     with pytest.raises(ValueError, match="camofox_key_file is empty"):
         load(conf)
+
+
+async def test_backslash_host_refused():
+    # Python reads the host of http://127.0.0.1\@93.184.215.14/ as 93.184.215.14 (public); a WHATWG
+    # parser (crw, trawl, the browser) reads 127.0.0.1. Such a URL must never reach a backend.
+    for url in ("http://127.0.0.1\\@93.184.215.14/", "http://10.0.0.5\\\\@93.184.215.14/x",
+                "https://169.254.169.254\\.93.184.215.14/"):
+        with pytest.raises(TargetRefused, match="backslash"):
+            await check_target(url, allow_private=False)
+    # A backslash in the path or query names no host: still fetched.
+    assert await check_target("http://93.184.215.14/a\\b?c=\\", allow_private=False)
+
+
+async def test_backslash_host_never_reaches_a_backend():
+    calls = []
+    routes = {(h, "/v1/scrape"): crw_ok() for h in ("pia-crw", "nord-crw")}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        with pytest.raises(TargetRefused):
+            await Fetcher(cfg(allow_private_targets=False), c).fetch("http://127.0.0.1\\@93.184.215.14/")
+    assert calls == []
+
+
+async def test_malformed_url_is_refused_not_an_error():
+    for url in ("http://[bad/", "http://[::1]@example.com/", "http://example.com:99999/", "http://example.com:x/"):
+        with pytest.raises(TargetRefused, match="not a valid URL"):
+            await check_target(url, allow_private=False)
+
+
+def test_rest_malformed_url_is_400(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, {}, tokens=False) as client:
+        r = client.get("/v1/fetch", params={"url": "http://[bad/"})
+    assert r.status_code == 400
+
+
+def test_firecrawl_scrape_malformed_url_is_400(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, {}, tokens=False) as client:
+        r = client.post("/v2/scrape", json={"url": "http://[bad/"})
+    assert r.status_code == 400
