@@ -90,3 +90,34 @@ async def test_not_discourse_falls_back_to_the_page():
     assert page.ok and page.markdown.startswith("# The first post only")
     assert len(calls) == 2                                              # one raw try, then the page
     assert any("raw view" in t for t in page.tried)
+
+
+async def test_discourse_page_that_times_out_is_partial_not_complete():
+    """Page 2 of a 130-post topic does not answer: the read says partial, a phrase from page 2 is
+    unverified (not absent), and the cut-short read is not cached."""
+    import json as json_lib
+    from bilatu import server, views
+    bodies = {"https://d.example/raw/7": raw_topic(1, 100)}
+    page_two = []
+
+    def fn(req):
+        if json_lib.loads(req.content)["url"].endswith("?page=2"):
+            page_two.append(1)
+            raise httpx.ReadTimeout("slow")
+        return crw_raw(bodies)(req)
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): fn}, [])) as c:
+        fetcher = Fetcher(cfg(), c)
+        page = await fetcher.fetch("https://d.example/t/a-topic/7")
+        assert page.ok and page.partial and "every post" not in page.note and "page 2 did not answer" in page.note
+        assert "## #100 user100" in page.markdown and "later posts were not read" in page.markdown
+        checked = views.must_contain(page.markdown, ["Post number 120"], page.partial)
+        assert checked[0]["status"] == "unverified"
+        await fetcher.fetch("https://d.example/t/a-topic/7")
+        assert len(page_two) == 2                                           # not served from the cache
+
+
+async def test_discourse_topic_that_ends_on_a_full_page_is_complete():
+    bodies = {"https://d.example/raw/7": raw_topic(1, 100), "https://d.example/raw/7?page=2": "no posts here " * 10}
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): crw_raw(bodies)}, [])) as c:
+        page = await Fetcher(cfg(), c).fetch("https://d.example/t/a-topic/7")
+    assert page.ok and not page.partial and "every post (100)" in page.note
