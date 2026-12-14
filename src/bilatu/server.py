@@ -339,23 +339,37 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         return await state.site_map(url, max(1, min(limit, 1000)), timeout=45)
 
     @mcp.tool(description="Open a page in a real browser. Returns a tab id and an accessibility snapshot "
-                          "whose element refs (e12) the other browse_ tools take. `session` keeps cookies between tabs.")
+                          "whose element refs (e12) the other browse_ tools take, the url and title it is "
+                          "on, and next_offset for browse_snapshot when the snapshot goes on. `session` "
+                          "keeps cookies between tabs.")
     async def browse_open(url: str, session: str = "default", ctx: Context | None = None) -> dict:
         url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
         tab = await cam.open(url, session)
-        return {"tab_id": tab, "snapshot": _clip(await guarded_snapshot(cam, tab), cfg.max_chars)}
+        return tab_view(tab, await guarded_snapshot(cam, tab))
 
-    async def guarded_snapshot(cam: Camofox, tab: str, offset: int = 0) -> str:
-        """The snapshot, unless the tab was led (a redirect, a script) to a non-public address:
-        then the tab is closed and nothing it saw is returned."""
-        text, landed = await cam.snapshot(tab, offset)
+    async def guarded_snapshot(cam: Camofox, tab: str, offset: int = 0) -> dict:
+        """The snapshot window (Camofox.snapshot_info), unless the tab was led (a redirect, a
+        script) to a non-public address: then the tab is closed and nothing it saw is returned."""
+        info = await cam.snapshot_info(tab, offset)
         try:
-            await check_landing(landed, cfg.allow_private_targets)
+            await check_landing(info["url"], cfg.allow_private_targets)
         except TargetRefused:
-            await cam.close(tab)
+            await cam._close_quietly(tab)
             raise
-        return text
+        return info
+
+    def tab_view(tab: str, info: dict) -> dict:
+        """What browse_open and browse_act return: the tab, where it is, and its snapshot, with
+        `next_offset` for browse_snapshot when there is more."""
+        out = {"tab_id": tab, "url": info["url"]}
+        if info["title"]:
+            out["title"] = info["title"]
+        out["snapshot"] = _clip(info["snapshot"], cfg.max_chars)
+        out["has_more"] = info["has_more"]
+        if info["has_more"]:
+            out["next_offset"] = info["next_offset"]
+        return out
 
     @mcp.tool(description="Act in a browser tab: action is click (ref), type (ref, text), press (key), "
                           "scroll (direction), navigate (url), back, forward or refresh. Returns the new snapshot.")
@@ -366,11 +380,16 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
         await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
-        return {"tab_id": tab_id, "snapshot": _clip(await guarded_snapshot(cam, tab_id), cfg.max_chars)}
+        return tab_view(tab_id, await guarded_snapshot(cam, tab_id))
 
-    @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one.")
+    @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one "
+                          "(a snapshot that goes on ends with the next offset to ask for).")
     async def browse_snapshot(tab_id: str, offset: int = 0, ctx: Context | None = None) -> str:
-        return _clip(await guarded_snapshot(state.camofox(browser_user(ctx)), tab_id, offset), cfg.max_chars)
+        info = await guarded_snapshot(state.camofox(browser_user(ctx)), tab_id, offset)
+        text = _clip(info["snapshot"], cfg.max_chars)
+        if info["has_more"]:
+            text += f"\n\n[more: browse_snapshot offset={info['next_offset']}]"
+        return text
 
     @mcp.tool(description="A PNG screenshot of a tab, for pages whose meaning is visual.")
     async def browse_screenshot(tab_id: str, ctx: Context | None = None) -> Image:
@@ -380,7 +399,15 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
 
     @mcp.tool(description="Close a browser tab.")
     async def browse_close(tab_id: str, ctx: Context | None = None) -> str:
-        await state.camofox(browser_user(ctx)).close(tab_id)
+        try:
+            await state.camofox(browser_user(ctx)).close(tab_id)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 404:
+                raise ToolError(f"no tab {tab_id} (already closed, or never opened)") from None
+            raise ToolError(f"the browser did not close tab {tab_id} (it answered {status})") from None
+        except httpx.HTTPError as exc:
+            raise ToolError(f"the browser could not be reached to close tab {tab_id} ({type(exc).__name__})") from None
         return "closed"
 
     # --- REST, for apps --------------------------------------------------------------------
