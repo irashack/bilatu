@@ -541,3 +541,56 @@ def test_browse_contexts_are_per_token(tmp_path, monkeypatch):
             assert r.status_code == 200 and not r.json()["result"].get("isError"), r.text
     assert len(users) == 3 and users[0] == users[2] != users[1]
     assert all(u.startswith("bilatu-") and "tok-" not in u for u in users)
+
+
+@pytest.mark.parametrize("content", ["miniflux:\n", "miniflux:   \n", ":tok-123\n", "miniflux tok-123\n",
+                                     "a:tok-1\nb:tok-1\n", "# only a comment\n"])
+def test_tokens_file_fails_closed(tmp_path, content):
+    """A token file that would let a request with no token in (an empty token matches the empty
+    token_from() of a request without Authorization) stops the server from starting."""
+    tok = tmp_path / "tokens"
+    tok.write_text("good:tok-123\n" + content if "only a comment" not in content else content)
+    with pytest.raises(ValueError) as err:
+        server.asgi_app(cfg(tokens_file=str(tok)))
+    assert "tok-1" not in str(err.value)   # errors name the line, never the secret
+
+
+def test_no_token_never_authenticates(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, {}) as client:
+        for headers in ({}, {"Authorization": "Bearer "}, {"Authorization": "Basic " + base64.b64encode(b"x:").decode()}):
+            assert client.get("/v1/search", params={"q": "x"}, headers=headers).status_code == 401
+            assert client.get("/search", params={"q": "x"}, headers=headers).status_code == 401
+            assert client.post("/search", json={"query": "x"}, headers=headers).status_code == 401
+    state = server.State(cfg(tokens_file=str(tmp_path / "tokens")))
+    assert state.authorized("") is None
+
+
+@pytest.mark.parametrize("field", ["proxy_password_file", "trawl_proxy_file"])
+def test_empty_proxy_secret_fails_closed(tmp_path, field):
+    """An empty proxy secret would send a lane's requests without its proxy (or its login):
+    refused at load, and on use if the file empties later."""
+    from bilatu.config import load
+    secret = tmp_path / "secret"
+    secret.write_text("\n")
+    proxy = 'proxy = "socks5h://exit:1080"\n' if field == "proxy_password_file" else ""
+    conf = tmp_path / "bilatu.toml"
+    conf.write_text(f'[[lanes]]\nname = "vpn"\ntrawl = "http://trawl:3000"\n{proxy}{field} = "{secret}"\n')
+    with pytest.raises(ValueError, match="empty"):
+        load(conf)
+    secret.write_text("s3cret\n" if field == "proxy_password_file" else "http://u:s3cret@exit:8888\n")
+    lane = load(conf).lanes[0]
+    assert "s3cret" in lane.trawl_proxy("example.org")
+    secret.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        lane.trawl_proxy("example.org")
+
+
+def test_empty_camofox_key_fails_closed(tmp_path):
+    from bilatu.config import load
+    key = tmp_path / "key"
+    key.write_text("  \n")
+    conf = tmp_path / "bilatu.toml"
+    conf.write_text(f'camofox = "http://camofox:9377"\ncamofox_key_file = "{key}"\n'
+                    '[[lanes]]\nname = "a"\ncrw = "http://crw:3000"\n')
+    with pytest.raises(ValueError, match="camofox_key_file is empty"):
+        load(conf)
