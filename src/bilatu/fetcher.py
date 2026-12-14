@@ -36,7 +36,8 @@ class Fetcher:
         self.cfg = cfg
         self.client = client
         self.pacer = Pacer(cfg.per_domain_interval)
-        self.cache = TTLCache(cfg.cache_entries)
+        self._inflight: dict[tuple, asyncio.Future] = {}
+        self.cache = TTLCache(cfg.cache_entries, cfg.cache_max_bytes, cfg.cache_max_page_bytes, size=page_bytes)
         self.memory: dict[str, str] = self._load_memory()
 
     # --- site memory -------------------------------------------------------------------------
@@ -111,6 +112,37 @@ class Fetcher:
         if not fresh and (hit := self.cache.get(key)) is not None:
             # A copy: a caller that sets a note or edits `tried` must not edit the cached page.
             return dataclasses.replace(hit, tried=list(hit.tried))
+        # Callers asking for a page that is already being fetched share that fetch's answer
+        # instead of queueing behind it at the site and fetching it again.
+        running = self._inflight.get(key)
+        if running is not None and not fresh:
+            try:
+                page = await asyncio.shield(running)
+                return dataclasses.replace(page, tried=list(page.tried))
+            except asyncio.CancelledError:
+                if not running.cancelled():
+                    raise                   # this caller was cancelled
+                # The fetch it waited on was cancelled (its caller's deadline): fetch it here.
+        future = asyncio.get_running_loop().create_future()
+        if not fresh:
+            self._inflight[key] = future
+        try:
+            page = await self._fetch_uncached(url, key, raw)
+        except Exception as exc:
+            future.set_exception(exc)
+            future.exception()              # retrieved: no warning when nobody was waiting
+            raise
+        except BaseException:
+            future.cancel()
+            raise
+        else:
+            future.set_result(page)
+            return page
+        finally:
+            if self._inflight.get(key) is future:
+                del self._inflight[key]
+
+    async def _fetch_uncached(self, url: str, key: tuple, raw: bool) -> Page:
         site = site_of(url)
         tried: list[str] = []
         causes: list[str] = []      # why each failed step failed (step_cause)
@@ -634,3 +666,8 @@ def summarize(causes: list[str]) -> str:
 
 def _busy_status(exc: Exception) -> bool:
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503)
+
+
+def page_bytes(page: Page) -> int:
+    """About how much memory a cached page's text takes (characters, not encoded bytes)."""
+    return len(page.markdown) + len(page.raw) + len(page.title) + len(page.note)

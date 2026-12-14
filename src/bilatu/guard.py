@@ -98,17 +98,26 @@ class _Release:
 
 
 class TTLCache:
-    def __init__(self, entries: int):
-        self.entries = entries
-        self._data: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
+    """Least recently used entries go first once there are more than `entries`, or, with a
+    `size` function, once their sizes add up to more than `max_bytes`. A value bigger than
+    `max_item_bytes` is not kept at all."""
+
+    def __init__(self, entries: int, max_bytes: int = 0, max_item_bytes: int = 0, size=None):
+        self.entries, self.max_bytes, self.max_item_bytes = entries, max_bytes, max_item_bytes
+        self.size = size
+        self.bytes = 0
+        self._data: OrderedDict[tuple, tuple[float, object, int]] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._data)
 
     def get(self, key: tuple):
         item = self._data.get(key)
         if item is None:
             return None
-        expires, value = item
+        expires, value, _ = item
         if expires < time.monotonic():
-            del self._data[key]
+            self._drop(key)
             return None
         self._data.move_to_end(key)
         return value
@@ -116,7 +125,18 @@ class TTLCache:
     def put(self, key: tuple, value, ttl: float):
         if ttl <= 0:
             return
-        self._data[key] = (time.monotonic() + ttl, value)
-        self._data.move_to_end(key)
-        while len(self._data) > self.entries:
-            self._data.popitem(last=False)
+        n = self.size(value) if self.size else 0
+        if self.max_item_bytes and n > self.max_item_bytes:
+            self._drop(key)            # an older, smaller copy would be stale now
+            return
+        self._drop(key)
+        self._data[key] = (time.monotonic() + ttl, value, n)
+        self.bytes += n
+        while len(self._data) > self.entries or (self.max_bytes and self.bytes > self.max_bytes):
+            _, (_, _, old) = self._data.popitem(last=False)
+            self.bytes -= old
+
+    def _drop(self, key: tuple) -> None:
+        item = self._data.pop(key, None)
+        if item is not None:
+            self.bytes -= item[2]
