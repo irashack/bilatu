@@ -665,3 +665,35 @@ async def test_crawl_job_cancels_crws_job_when_polling_fails(answer):
         with pytest.raises(Exception):
             await Crw("http://crw", c).crawl_job("https://docs.example/", 5, 1)
     assert ("DELETE", "/v1/crawl/j1") in seen
+@pytest.mark.parametrize("status,body", [(404, ""), (410, "410 Gone"), (404, "# Not Found")])
+async def test_a_missing_page_is_gone_not_blocked(status, body):
+    crw = lambda req: httpx.Response(200, json={"success": True, "data": {"markdown": body,
+                                                                          "metadata": {"statusCode": status}}})
+    trawl = lambda req: httpx.Response(200, json={"html": body, "status": status, "tier": 1})
+    routes = {(h, "/v1/scrape"): crw for h in ("pia-crw", "nord-crw")}
+    routes.update({(h, "/scrape"): trawl for h in ("pia-trawl", "nord-trawl")})
+    calls = []
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch("https://shop.example/old")
+    assert not page.ok and not page.blocked and page.reason == "gone" and page.status == status
+    assert "the page is gone" in page.error
+    assert not any(host == "camofox" for host, _ in calls)          # no browser for a missing page
+
+
+async def test_a_404_app_shell_still_goes_to_the_browser():
+    shell = "<html><body><noscript>You need to enable JavaScript to run this app.</noscript></body></html>"
+    crw = lambda req: httpx.Response(200, json={"success": True, "data": {
+        "markdown": "You need to enable JavaScript to run this app.", "rawHtml": shell, "metadata": {"statusCode": 404}}})
+    routes = {(h, "/v1/scrape"): crw for h in ("pia-crw", "nord-crw")}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch("https://spa.example/route")
+    assert page.reason != "gone"
+
+
+def test_firecrawl_markdown_scrape_keeps_crws_description_and_language(tmp_path, monkeypatch):
+    md = "# Hedgehogs\n\n" + "Hedgehogs eat beetles and caterpillars. " * 20
+    crw = lambda req: httpx.Response(200, json={"success": True, "data": {"markdown": md, "metadata": {
+        "statusCode": 200, "title": "Hedgehogs", "description": "What hedgehogs eat", "language": "en"}}})
+    with make_client(tmp_path, monkeypatch, {("pia-crw", "/v1/scrape"): crw}, tokens=False) as client:
+        meta = client.post("/v2/scrape", json={"url": "https://e.example/h"}).json()["data"]["metadata"]
+    assert meta["description"] == "What hedgehogs eat" and meta["language"] == "en"

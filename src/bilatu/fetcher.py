@@ -17,8 +17,8 @@ from pathlib import Path
 import httpx
 
 from . import boilerplate, ocr, reddit, sites, stackexchange, youtube
-from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, RETRYABLE, SITE_BLOCKED, TIMEOUT,
-                       Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
+from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, GONE, GONE_STATUS, RETRYABLE, SITE_BLOCKED,
+                       TIMEOUT, Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
                        snapshot_markdown)
 from .htmlmd import html_markdown
 from .tidy import tidy
@@ -633,11 +633,22 @@ class Fetcher:
     def _judged(self, page: Page, raw: bool) -> Page:
         """A page the backend called a success but that holds no content (empty, a JavaScript
         shell, a challenge) is a refusal: the next tool or lane is tried and it is not cached."""
+        if (page.status in GONE_STATUS and page.reason in ("", FAILED) and not page.blocked
+                and (page.error or not (page.markdown or page.raw))):
+            # A missing page is the site's answer, not a refusal: no "blocked", no browser.
+            page.blocked, page.reason = False, GONE
+            page.error = f"the site answered {page.status} (the page is gone)"
+            return page
         if page.blocked or page.error:
             return page
         why = judge(page.status, page.raw if raw else page.markdown, html=page.raw,
                     raw_mode=raw, min_chars=self.cfg.min_content_chars, content_type=page.content_type)
-        if why:
+        if why and page.status in GONE_STATUS and not RENDER_CLASS.search(why):
+            # A short "404 Not Found" page: gone, not a refusal. A 404 that is an app shell (a
+            # single-page app's 404.html) still goes to a browser.
+            page.reason = GONE
+            page.error = f"the site answered {page.status} (the page is gone)"
+        elif why:
             page.blocked, page.error = True, why
             if RENDER_CLASS.search(why):
                 page.reason = "needs_render"
@@ -658,7 +669,7 @@ STEP_RESERVE = 15.0
 def step_cause(page: Page) -> str:
     """Why one failed step failed: Bilatu's side (busy, timeout, unavailable), the site refusing
     (a refusal, a challenge, an empty shell), or unknown."""
-    if page.reason in RETRYABLE or page.reason == FAILED:
+    if page.reason in RETRYABLE or page.reason in (FAILED, GONE):
         return page.reason
     if page.blocked:
         return SITE_BLOCKED
@@ -671,6 +682,8 @@ def summarize(causes: list[str]) -> str:
     answer (busy first, then timeout, then an unreachable backend)."""
     if causes and all(c == SITE_BLOCKED for c in causes):
         return SITE_BLOCKED
+    if causes and all(c == GONE for c in causes):
+        return GONE                 # every exit was told the page is gone (404 or 410)
     for reason in (BACKEND_BUSY, TIMEOUT, BACKEND_UNAVAILABLE):
         if reason in causes:
             return reason

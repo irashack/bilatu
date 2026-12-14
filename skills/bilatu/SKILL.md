@@ -39,6 +39,8 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
   content elsewhere: another outlet, the site's RSS feed or API, an archive copy, or `search` for
   a quote from it. If the page really matters, tell the person, who can open it in their own
   browser.
+- **When `fetch` says `reason: "gone"`**, the site answered 404 or 410: the page no longer exists
+  there. Don't retry it; look for it in an archive copy or `search` for where it moved.
 - **When `fetch` says `retryable: true`** (`reason` `backend_busy`, `timeout` or
   `backend_unavailable`), the problem was on Bilatu's side (its browsers were all busy, or a backend
   was slow or down), not the site: `blocked` is false. Wait half a minute and fetch it again,
