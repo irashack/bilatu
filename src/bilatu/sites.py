@@ -27,7 +27,10 @@ DISCOURSE_MAX_PAGES = 5
 
 def rewrite(url: str) -> str:
     """The URL to fetch instead of `url`, or `url` itself."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url                  # malformed: check_target refuses it
     if (parts.hostname or "").lower() == "old.reddit.com":
         return urlunsplit(parts._replace(netloc="www.reddit.com"))
     return url
