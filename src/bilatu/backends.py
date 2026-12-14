@@ -535,7 +535,7 @@ class Camofox:
 
     async def snapshot_info(self, tab: str, offset: int = 0) -> dict:
         """One window of the tab's snapshot: `snapshot`, the `url` it is on, its `title` when the
-        backend gives one, and `has_more` with `next_offset` when the snapshot goes on."""
+        backend gives one (camofox-browser does not: see title()), and `has_more` with `next_offset` when the snapshot goes on."""
         r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
                                   params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
         r.raise_for_status()
@@ -567,11 +567,26 @@ class Camofox:
         r.raise_for_status()
         return r.content
 
-    async def close(self, tab: str) -> None:
-        """Close a tab; raises httpx.HTTPStatusError when camofox-browser says it did not."""
+    async def close(self, tab: str, check: bool = False) -> None:
+        """Close a tab; raises httpx.HTTPStatusError when camofox-browser says it did not. camofox
+        answers 200 to a DELETE of a tab it does not have, so with `check` the tab is looked up
+        first (GET /tabs/<id>/stats, 404 for a tab this user id does not have) and that 404 raised."""
+        if check:
+            r = await self.client.get(f"{self.base}/tabs/{tab}/stats", params={"userId": self.user},
+                                      headers=self.headers, timeout=30)
+            r.raise_for_status()
         r = await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.user},
                                       headers=self.headers, timeout=30)
         r.raise_for_status()
+
+    async def title(self, tab: str) -> str:
+        """The tab's document.title, or "" when it has none or the browser cannot say: camofox's
+        snapshot carries no title."""
+        try:
+            value = await self.evaluate(tab, "document.title", 5000)
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            return ""
+        return " ".join(value.split())[:300] if isinstance(value, str) else ""
 
     async def evaluate(self, tab: str, expression: str, timeout_ms: int = 30000):
         d = await self._post(f"/tabs/{tab}/evaluate", {"expression": expression, "timeout": timeout_ms},

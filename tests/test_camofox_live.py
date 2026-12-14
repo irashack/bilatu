@@ -117,3 +117,26 @@ async def test_byte_cap_and_chunks_in_camoufox(monkeypatch):
         await read(f"{FILES}/ocr-check.pdf", max_bytes=len(SCAN) - 1)
     with pytest.raises(RuntimeError, match="over"):
         await read(f"{FILES}/page.html", max_bytes=len(PAGE) - 1)
+
+
+async def test_browse_title_and_close_of_an_unknown_tab_in_camoufox():
+    """camofox-browser's snapshot has no title and it answers 200 to closing a tab it does not
+    have: Bilatu reads document.title, and its checked close refuses a tab it does not have."""
+    async with httpx.AsyncClient() as client:
+        cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
+        try:
+            tab = await cam.open(f"{FILES}/page.html", "browse")
+            info = await cam.snapshot_info(tab)
+            print(f"snapshot title {info['title']!r}, document.title {await cam.title(tab)!r}")
+            assert await cam.title(tab) == "Not a PDF"
+            bogus = await client.request("DELETE", f"{BASE}/tabs/bogus-{uuid.uuid4().hex[:8]}",
+                                         json={"userId": cam.user}, headers=cam.headers, timeout=30)
+            assert bogus.status_code == 200, bogus.status_code   # what the stand-in in test_browse.py copies
+            with pytest.raises(httpx.HTTPStatusError) as err:
+                await cam.close(f"bogus-{uuid.uuid4().hex[:8]}", check=True)
+            assert err.value.response.status_code == 404
+            await cam.close(tab, check=True)
+            with pytest.raises(httpx.HTTPStatusError):
+                await cam.close(tab, check=True)
+        finally:
+            await cam.drop_session()

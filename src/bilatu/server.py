@@ -359,7 +359,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
         tab = await cam.open(url, session)
-        return tab_view(tab, await guarded_snapshot(cam, tab))
+        return await tab_view(cam, tab, await guarded_snapshot(cam, tab))
 
     async def guarded_snapshot(cam: Camofox, tab: str, offset: int = 0) -> dict:
         """The snapshot window (Camofox.snapshot_info), unless the tab was led (a redirect, a
@@ -372,12 +372,13 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             raise
         return info
 
-    def tab_view(tab: str, info: dict) -> dict:
-        """What browse_open and browse_act return: the tab, where it is, and its snapshot, with
-        `next_offset` for browse_snapshot when there is more."""
+    async def tab_view(cam: Camofox, tab: str, info: dict) -> dict:
+        """What browse_open and browse_act return: the tab, where it is, its title, and its
+        snapshot, with `next_offset` for browse_snapshot when there is more."""
         out = {"tab_id": tab, "url": info["url"]}
-        if info["title"]:
-            out["title"] = info["title"]
+        title = info["title"] or await cam.title(tab)
+        if title:
+            out["title"] = title
         out["snapshot"] = _clip(info["snapshot"], cfg.max_chars)
         out["has_more"] = info["has_more"]
         if info["has_more"]:
@@ -393,7 +394,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
         await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
-        return tab_view(tab_id, await guarded_snapshot(cam, tab_id))
+        return await tab_view(cam, tab_id, await guarded_snapshot(cam, tab_id))
 
     @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one "
                           "(a snapshot that goes on ends with the next offset to ask for).")
@@ -415,7 +416,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     @mcp.tool(description="Close a browser tab.")
     async def browse_close(tab_id: str, ctx: Context | None = None) -> str:
         try:
-            await state.camofox(browser_user(ctx)).close(tab_id)
+            # Checked first: camofox-browser answers 200 to closing a tab it does not have.
+            await state.camofox(browser_user(ctx)).close(tab_id, check=True)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status == 404:
