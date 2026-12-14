@@ -140,3 +140,19 @@ async def test_browse_title_and_close_of_an_unknown_tab_in_camoufox():
                 await cam.close(tab, check=True)
         finally:
             await cam.drop_session()
+
+
+# The camofox-live job checks camofox-browser's own log after these tests: no line holds this, and
+# the "tab created" line for page.html is there without its query string and fragment.
+LOG_MARKER = "bilatu-search-text-marker"
+
+
+async def test_tab_with_a_query_string_in_camoufox():
+    async with live_client() as client:
+        cam = Camofox(BASE, client, key(), user=f"bilatu-live-{uuid.uuid4().hex[:12]}")
+        try:
+            tab = await cam.open(f"{FILES}/page.html?q={LOG_MARKER}&x=1#{LOG_MARKER}", "browse")
+            assert await cam.title(tab) == "Not a PDF"
+            await cam._close_quietly(tab)
+        finally:
+            await cam.drop_session()

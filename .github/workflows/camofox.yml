@@ -1,4 +1,5 @@
-# camofox-browser with an API key required on every route except GET /health.
+# camofox-browser with an API key required on every route except GET /health, and no query
+# strings or fragments in its log lines.
 # A camofox-v<upstream>-bilatu.<n> tag or dispatch publishes the tested amd64 image.
 name: camofox
 
@@ -92,6 +93,8 @@ jobs:
             echo "health=$h tabs(no key)=$open snapshot(no key)=$snap screenshot(no key)=$shot tabs(wrong key)=$wrong tabs(key)=$ok"
             docker logs "$name" 2>&1 | grep -q 'bilatu-auth. every route' \
               || { docker logs "$name" 2>&1 | tail -30; echo "the key check did not load" >&2; exit 1; }
+            docker logs "$name" 2>&1 | grep -q 'bilatu-quiet-urls. log lines carry no query strings' \
+              || { docker logs "$name" 2>&1 | tail -30; echo "the quiet-urls preload did not wrap camofox-browser's log()" >&2; exit 1; }
             test "$h" = 200 && test "$open" = 403 && test "$snap" = 403 && test "$shot" = 403 \
               && test "$wrong" = 403 && test "$ok" = 200 \
               || { docker logs "$name" 2>&1 | tail -30; echo "camofox-browser's key check failed" >&2; exit 1; }
