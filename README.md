@@ -132,6 +132,9 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   reach. A token file with an empty token, a line that is not `name:token` or a repeated token
   stops Bilatu from starting, and so does an empty proxy password, proxy URL or camofox key file.
   Each token gets its own browser context (cookies and sign-ins) for the `browse_*` tools.
+  Logs hold timings, counts, site names and failure types, never a search query or a full URL:
+  the HTTP client's per-request lines are off unless you pass `--log-requests`, and then their
+  query strings are redacted.
   Callers' path patterns get half a second of matching per request; a pattern that runs out of
   time matches nothing.
 - **One interface.** The MCP tools and the REST API share one cache and the same backends. MCP

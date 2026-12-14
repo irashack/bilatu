@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import logging
 
 from . import __version__
 from .config import load
@@ -13,6 +12,10 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="bilatu", description="Search, fetch and browse for agents and apps.")
     p.add_argument("--config", help="TOML config (default: $BILATU_CONFIG or ./bilatu.toml)")
     p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--log-level", default="info", choices=("debug", "info", "warning", "error"),
+                   help="Bilatu's own log level (default info: timings and failures, never queries or URLs)")
+    p.add_argument("--log-requests", action="store_true",
+                   help="also log each backend request, with query strings redacted")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="HTTP: MCP at /mcp, REST at /v1")
     s.add_argument("--host", default="127.0.0.1")
@@ -29,7 +32,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "rerank-check":
         from .rerank import DEFAULT_MODEL, check
         return check(args.model or DEFAULT_MODEL)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from .logs import configure
+    configure(args.log_level, args.log_requests)
     cfg = load(args.config)
     if args.cmd == "serve":
         import uvicorn
