@@ -26,7 +26,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import Crw, html_title, judge
+from .backends import BACKEND_BUSY, TIMEOUT, Crw, html_title, judge
 from .excerpt import excerpt
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
@@ -58,7 +58,8 @@ class FirecrawlError(Exception):
 
 def _error(status: int, message: str) -> Response:
     """Firecrawl's error shape: the SDKs read `error`."""
-    return JSONResponse({"success": False, "error": message}, status_code=status)
+    return JSONResponse({"success": False, "error": message}, status_code=status,
+                        headers={"Retry-After": "30"} if status == 503 else None)
 
 
 def _int(body: dict, key: str, default: int, low: int, high: int) -> int:
@@ -259,7 +260,10 @@ class Firecrawl:
                     raise FirecrawlError(403, "the site blocked every lane")
                 if page.reason == "pdf_scanned":
                     raise FirecrawlError(422, "a scanned PDF with no text layer, and OCR did not read it")
-                if "out of time" in (page.error or ""):
+                if page.reason == BACKEND_BUSY:
+                    # Bilatu's own browsers are all busy: the site refused nothing.
+                    raise FirecrawlError(503, "the fetch backends are busy; retry shortly")
+                if page.reason == TIMEOUT or "out of time" in (page.error or ""):
                     raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
                 raise FirecrawlError(502, "no lane returned the page")
             return page

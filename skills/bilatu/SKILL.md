@@ -26,11 +26,16 @@ Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` 
 - **When `search` fails with "search degraded"**, every search engine failed or found nothing:
   it is an outage, not proof that nothing exists. Wait a minute and try again, or rephrase; say so
   if it keeps failing rather than answering from memory as if you had searched.
-- **When `fetch` says blocked**, every exit and tool was refused, or each returned only an empty
-  page, a "turn JavaScript on" shell or a bot challenge (those count as refusals too). Don't retry it. Try the same
+- **When `fetch` says blocked** (`reason: "site_blocked"` or `"needs_render"`), the site refused
+  every exit and tool, or each returned only an empty page, a "turn JavaScript on" shell or a bot
+  challenge (those count as refusals too). Don't retry it. Try the same
   content elsewhere: another outlet, the site's RSS feed or API, an archive copy, or `search` for
   a quote from it. If the page really matters, tell the person, who can open it in their own
   browser.
+- **When `fetch` says `retryable: true`** (`reason` `backend_busy`, `timeout` or
+  `backend_unavailable`), the problem was on Bilatu's side (its browsers were all busy, or a backend
+  was slow or down), not the site: `blocked` is false. Wait half a minute and fetch it again,
+  once or twice; if it still fails, use another source and say the page could not be read.
 - **A scanned PDF** comes back read with OCR, with a `note` saying so: check names and figures
   against another source when they matter. `reason: "pdf_scanned"` (not blocked) means the
   document exists but OCR couldn't read it; `browse_open` shows its pages.

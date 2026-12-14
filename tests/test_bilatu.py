@@ -429,7 +429,10 @@ def test_rest_fetch_empty_is_502(tmp_path, monkeypatch):
     routes.update({(h, "/scrape"): trawl_fail for h in ("pia-trawl", "nord-trawl")})
     with make_client(tmp_path, monkeypatch, routes, tokens=False) as client:
         r = client.get("/v1/fetch", params={"url": "https://spa.example/"})
-    assert r.status_code == 502 and r.json()["blocked"] and r.json()["tried"][0].startswith("pia/crw: empty page")
+    assert r.status_code == 502 and r.json()["tried"][0].startswith("pia/crw: empty page")
+    # Every lane refused, but the browser fallback was unreachable (no camofox route here): that
+    # last chance was Bilatu's side, so the answer is not "the site blocked you".
+    assert not r.json()["blocked"] and r.json()["reason"] == "backend_unavailable" and r.json()["retryable"]
 
 
 async def test_fetch_deadline_stops_the_ladder():
