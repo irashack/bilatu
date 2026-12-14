@@ -227,13 +227,18 @@ class Fetcher:
                 if page.reason == "pdf_scanned":
                     # Every tool would download the same page images: OCR them instead.
                     break
+                if page.reason == GONE:
+                    # The site said the page is gone: another exit would only hear the same, or
+                    # fail in its own way (trawl reads a proxied empty 404 as a proxy failure)
+                    # and hide the site's answer.
+                    break
                 if page.reason == "needs_render" or (mark and tool == "render"):
                     needs_render = True
                     if (tool == "crw" and lane.render and self.cfg.render_renderer and not raw
                             and lane.name not in rendered):
                         rendered.add(lane.name)
                         steps.insert(i, (lane, "render"))
-            if (last is not None and last.reason != "pdf_scanned" and needs_render and not raw and not browsed
+            if (last is not None and last.reason not in ("pdf_scanned", GONE) and needs_render and not raw and not browsed
                     and self.cfg.camofox and self.cfg.render_renderer):
                 page = await self._try_browser(url, tried, deadline)
                 if page.ok:
@@ -244,6 +249,8 @@ class Fetcher:
         if last.reason == "pdf_scanned":
             return await self._scanned_pdf(url, key, tried, raw)
         last.tried = tried
+        if last.reason == GONE:
+            return last             # the site's answer outranks what earlier steps ran into
         if not last.error:
             last.error = "no lane returned the page"
         final = summarize(causes)

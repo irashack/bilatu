@@ -127,7 +127,7 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   the site refused every exit and tool; `backend_busy`, `timeout` or `backend_unavailable`
   (`retryable: true`) when the cause was Bilatu's own side, such as a browser pool with no free
   browser, so asking again shortly may work; `gone` when the site answered 404 or 410 with no
-  page worth reading (change tracking reports such a page `removed`); `failed` when nothing says whose fault it was. REST
+  page worth reading (no other exit is asked then; change tracking reports such a page `removed`); `failed` when nothing says whose fault it was. REST
   answers 503 with `Retry-After` for `backend_busy`, 504 for `timeout`, 502 otherwise.
 - **Safety.** Targets that resolve to private, loopback or link-local addresses are refused, and
   so is a page whose redirects or browser navigation end on one. The backends resolve names

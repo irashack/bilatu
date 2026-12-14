@@ -697,3 +697,53 @@ def test_firecrawl_markdown_scrape_keeps_crws_description_and_language(tmp_path,
     with make_client(tmp_path, monkeypatch, {("pia-crw", "/v1/scrape"): crw}, tokens=False) as client:
         meta = client.post("/v2/scrape", json={"url": "https://e.example/h"}).json()["data"]["metadata"]
     assert meta["description"] == "What hedgehogs eat" and meta["language"] == "en"
+
+
+def _crw_gone(status):
+    return lambda req: httpx.Response(200, json={"success": True, "data": {"markdown": "",
+                                                                           "metadata": {"statusCode": status}}})
+
+
+def _trawl_proxy_failed(req):
+    # trawl 1.13.0 through a lane proxy reads a bare 404 or 410 as a proxy failure, with no status of the site's.
+    return httpx.Response(500, json={"error": "proxy-connection-failed", "timings": []})
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_gone_ends_the_lane_walk(status):
+    routes = {(h, "/v1/scrape"): _crw_gone(status) for h in ("pia-crw", "nord-crw")}
+    routes.update({(h, "/scrape"): _trawl_proxy_failed for h in ("pia-trawl", "nord-trawl")})
+    calls = []
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(ladder="crw-first"), c).fetch("https://httpbin.example/status")
+    assert page.reason == "gone" and page.status == status and not page.blocked
+    assert calls == [("pia-crw", "/v1/scrape")]                  # no other exit asked
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_gone_outranks_an_earlier_lane_error(status):
+    # A proxied trawl that goes first fails in its own way; the site's answer from the next lane wins.
+    lanes = (Lane("pia", "", "http://pia-trawl"), Lane("nord", "http://nord-crw", "http://nord-trawl"))
+    routes = {("nord-crw", "/v1/scrape"): _crw_gone(status),
+              ("pia-trawl", "/scrape"): _trawl_proxy_failed, ("nord-trawl", "/scrape"): _trawl_proxy_failed}
+    calls = []
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(lanes=lanes), c).fetch("https://httpbin.example/status")
+    assert page.reason == "gone" and page.status == status and "the page is gone" in page.error
+    assert ("nord-trawl", "/scrape") not in calls and not any(h == "camofox" for h, _ in calls)
+    assert any("proxy-connection-failed" in step for step in page.tried)
+
+
+async def test_a_failed_trawl_scrape_reports_no_status_of_its_own():
+    from bilatu.backends import Trawl
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_trawl_proxy_failed)) as c:
+        page = await Trawl("http://trawl", c).scrape("https://httpbin.example/status/404", proxy="http://exit:8888")
+    assert not page.ok and page.status == 0 and page.reason == "failed" and "proxy-connection-failed" in page.error
+
+
+async def test_crws_own_404_is_not_the_page_being_gone():
+    from bilatu.backends import Crw
+    route = lambda req: httpx.Response(404, json={"error": "no route"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as c:
+        page = await Crw("http://crw", c).scrape("https://example.org/a")
+    assert page.status == 0 and page.error
