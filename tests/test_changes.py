@@ -126,3 +126,25 @@ def test_snapshots_in_memory_are_capped():
     for i in range(4):
         snaps.track("t", f"https://a.example/{i}", "page", 200, opts)
     assert len(snaps.memory) == 2
+
+
+def test_a_change_past_max_chars_is_still_changed(tmp_path):
+    """The whole page decides same or changed; only the kept copy (the diff's base) is bounded."""
+    opts = {"modes": ["git-diff"], "tag": None}
+    snaps = Snapshots(str(tmp_path), 100)
+    head = "# Long page\n" + "\n".join(f"line {i}" for i in range(50))
+    assert snaps.track("t", "https://a.example/", head + "\nprice: $9", 200, opts)["changeStatus"] == "new"
+    same = snaps.track("t", "https://a.example/", head + "\nprice: $9  \n", 200, opts)
+    assert same["changeStatus"] == "same"
+    out = snaps.track("t", "https://a.example/", head + "\nprice: $12", 200, opts)
+    assert out["changeStatus"] == "changed" and out["diffIncomplete"] is True
+
+
+def test_snapshot_without_a_hash_still_compares(tmp_path):
+    """A snapshot written before hashes were kept is compared by its text."""
+    opts = {"modes": [], "tag": None}
+    snaps = Snapshots(str(tmp_path), 1000)
+    key = Snapshots.key("t", None, "https://a.example/")
+    snaps.put(key, {"at": "2026-01-01T00:00:00.000+00:00", "markdown": "one"}, "t")
+    assert snaps.track("t", "https://a.example/", "one", 200, opts)["changeStatus"] == "same"
+    assert snaps.track("t", "https://a.example/", "two", 200, opts)["changeStatus"] == "changed"
