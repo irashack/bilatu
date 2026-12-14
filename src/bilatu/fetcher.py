@@ -560,9 +560,13 @@ class Fetcher:
             return failed(_scrub(f"could not download it in the browser: {type(exc).__name__}: {exc}"[:200]))
         note = f"no text layer, OCR'd ({done} of {total} pages)"
         tried.append(f"ocr: {note}")
+        # Stopped before the page cap (OCR ran out of time): cut short, so not cached, and the
+        # next fetch reads it again. Stopping at the cap is a complete answer for that cap.
+        interrupted = done < min(total, max(1, self.cfg.ocr_max_pages))
         page = Page(url, status=200, markdown=text, content_type="application/pdf", via="camofox/ocr",
-                    tried=tried, note=note, partial=done < total)
-        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+                    tried=tried, note=note, partial=done < total, interrupted=interrupted)
+        if not interrupted:
+            self.cache.put(key, page, self.cfg.fetch_cache_ttl)
         return page
 
     async def _pdf_bytes(self, url: str) -> bytes:

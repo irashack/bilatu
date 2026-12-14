@@ -637,3 +637,31 @@ def test_firecrawl_scrape_malformed_url_is_400(tmp_path, monkeypatch):
     with make_client(tmp_path, monkeypatch, {}, tokens=False) as client:
         r = client.post("/v2/scrape", json={"url": "http://[bad/"})
     assert r.status_code == 400
+def test_must_contain_never_checks_a_long_phrase_by_its_start():
+    from bilatu import views
+    row, = views.must_contain("x" * 200, ["x" * 200 + "NOTPRESENT"], partial=False)
+    assert row["status"] == "unverified" and row["count"] == 0 and "longer than 200" in row["why"]
+    row, = views.must_contain("x" * 200, ["x" * 200], partial=False)
+    assert row["status"] == "found"
+
+
+@pytest.mark.parametrize("answer", [
+    lambda req: httpx.Response(500, json={"error": "boom"}),
+    lambda req: httpx.Response(200, json=["not", "an", "object"]),
+    lambda req: httpx.Response(200, text="not json"),
+])
+async def test_crawl_job_cancels_crws_job_when_polling_fails(answer):
+    from bilatu.backends import Crw
+    seen = []
+
+    def handle(req):
+        seen.append((req.method, req.url.path))
+        if req.method == "POST":
+            return httpx.Response(200, json={"success": True, "id": "j1"})
+        if req.method == "DELETE":
+            return httpx.Response(200, json={"success": True})
+        return answer(req)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+        with pytest.raises(Exception):
+            await Crw("http://crw", c).crawl_job("https://docs.example/", 5, 1)
+    assert ("DELETE", "/v1/crawl/j1") in seen

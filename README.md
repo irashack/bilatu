@@ -255,7 +255,8 @@ Three more ways to read less (MCP `fetch` and `GET /v1/fetch`):
   `absent` when Bilatu read the whole page and `unverified` when it read part of it (`partial`:
   Reddit replies it did not open, OCR pages it did not reach, answers past the first 30). Phrases
   match literally, ignoring case and runs of whitespace; they are not regular expressions, so a
-  caller's pattern can't tie up the server. Asked alone, `must_contain` returns only the
+  caller's pattern can't tie up the server. A phrase over 200 characters is `unverified`, not checked
+  by its start. Asked alone, `must_contain` returns only the
   findings; add `query`, `section` or `max_chars` to get text too.
 
 GitHub's "You signed in with another tab or window" session banners and signed-out comment
@@ -271,7 +272,7 @@ client's base URL to Bilatu (`http://bilatu:8080`, no path) and its API key to a
 | `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
 | `POST /extract` | Up to 20 `urls` read through the lanes, as `markdown` or `text` (`format`); `include_images`; `query` keeps the most relevant passages. Pages no lane returned are in `failed_results` |
 | `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format` |
-| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; when that fails or outlasts `timeout` (30 s; a large site's sitemap can take minutes), the answer is the links on the page itself |
+| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; when that fails or takes more than two thirds of `timeout` (30 s; a large site's sitemap can take minutes), the answer is the links on the page itself, read in the time left |
 
 ```python
 from tavily import TavilyClient

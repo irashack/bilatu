@@ -9,7 +9,8 @@ phrases the page must contain.
   part of it (comments it did not open, OCR pages it did not reach, answers past the first
   page) the phrase is "unverified", so a claim is never reported false on a partial read.
   Phrases are matched literally, ignoring case and runs of whitespace: patterns from a caller
-  are not compiled as regular expressions, so a pattern cannot tie up the server.
+  are not compiled as regular expressions, so a pattern cannot tie up the server. A phrase
+  longer than MAX_PHRASE_CHARS is not checked ("unverified"), never checked by its start alone.
 
 The idea of these views comes from donsetch (github.com/dondai44423/donsetch, AGPL-3.0-only);
 this is our own code, no donsetch code is used.
@@ -90,8 +91,14 @@ def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]
 
     out = []
     for phrase in phrases[:MAX_PHRASES]:
-        phrase = " ".join(str(phrase).split())[:MAX_PHRASE_CHARS]
+        phrase = " ".join(str(phrase).split())
         if not phrase:
+            continue
+        if len(phrase) > MAX_PHRASE_CHARS:
+            # Checking only the start of a phrase could say "found" for one that is not there.
+            out.append({"phrase": phrase[:MAX_PHRASE_CHARS] + "…", "status": "unverified", "count": 0,
+                        "why": f"the phrase is longer than {MAX_PHRASE_CHARS} characters; "
+                               "ask for a shorter one"})
             continue
         hits = list(_pattern(phrase).finditer(markdown))
         ids: list[str] = []

@@ -8,6 +8,7 @@ What Bilatu has no counterpart for is accepted and left out: `include_answer` gi
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import uuid
@@ -46,6 +47,18 @@ def _int(body: dict, key: str, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         raise TavilyError(400, f"{key} must be a whole number")
     return max(low, min(value, high))
+
+
+def _seconds(body: dict, keys: tuple[str, ...], default: float) -> float:
+    """A timeout in seconds from the first of `keys` that is set: a positive number, or 400."""
+    value = next((body[k] for k in keys if body.get(k) not in (None, "", 0)), default)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise TavilyError(400, f"{keys[0]} must be a number of seconds")
+    if not math.isfinite(value) or value <= 0:
+        raise TavilyError(400, f"{keys[0]} must be a positive number of seconds")
+    return value
 
 
 def _list(body: dict, key: str) -> list[str]:
@@ -219,7 +232,7 @@ class Tavily:
         # Advanced depth reads each result and gives its most relevant passages as `content`;
         # include_raw_content gives the whole page. Both read through the lane ladder.
         if results and (raw_mode or depth == "advanced"):
-            timeout = float(body.get("fetch_timeout") or body.get("timeout") or 45)
+            timeout = _seconds(body, ("fetch_timeout", "timeout"), 45)
             gate = asyncio.Semaphore(FETCHES_AT_ONCE)
 
             async def enrich(r: dict) -> None:
@@ -253,7 +266,7 @@ class Tavily:
         if len(urls) > MAX_EXTRACT_URLS:
             raise TavilyError(400, f"at most {MAX_EXTRACT_URLS} urls per request")
         fmt = "text" if body.get("format") == "text" else "markdown"
-        timeout = float(body.get("timeout") or 60)
+        timeout = _seconds(body, ("timeout",), 60)
         query = str(body.get("query") or "").strip()
         chunks_per_source = _int(body, "chunks_per_source", 3, 1, 5)
         gate = asyncio.Semaphore(FETCHES_AT_ONCE)
@@ -329,7 +342,8 @@ class Tavily:
         pages = await crw.crawl(url, limit, depth)
         results = []
         for p in pages:
-            if not p["url"] or not keep(p["url"]):
+            # The page a redirect landed on is held to the same host and path filters.
+            if not p["url"] or not keep(p["url"]) or (p["landed"] and not keep(p["landed"])):
                 continue
             try:
                 await check_landing(p["url"], self.cfg.allow_private_targets)
@@ -355,7 +369,7 @@ class Tavily:
         # Ask the backend for no more than is needed: Tavily's clients expect map to stop at
         # `limit` and answer fast. A filter needs a few spare links to choose from.
         want = min(1000, limit * 5) if filtered else limit
-        timeout = min(float(body.get("timeout") or 30), 110)
+        timeout = min(_seconds(body, ("timeout",), 30), 110)
         links = [u for u in await self.state.site_map(url, want, timeout) if u and keep(u)]
         return self._envelope(started, base_url=url, results=links[:limit])
 

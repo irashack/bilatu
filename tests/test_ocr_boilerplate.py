@@ -469,3 +469,30 @@ async def test_snapshot_window_that_fails_marks_the_read_incomplete():
     async with httpx.AsyncClient(transport=httpx.MockTransport(endless)) as c:
         text, url, complete = await Camofox("http://camofox", c).snapshot_all("t1", pages=3)
     assert text.count("more") == 3 and not complete
+
+
+async def test_ocr_cut_short_by_time_is_not_cached(fake_ocr):
+    (fake_ocr / "tesseract").write_text('#!/bin/sh\ncase "$1" in *p1.png) echo "PAGE ONE TEXT";; *) exec sleep 30;; esac\n')
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_scanned,
+              **camofox_routes(snapshot="", url=DOJ, evaluate=pdf_evaluate())}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(ocr_timeout=3), c)
+        page = await f.fetch(DOJ)
+        assert page.ok and page.partial and page.interrupted and "1 of 2 pages" in page.note
+        calls.clear()
+        await f.fetch(DOJ)
+    assert ("pia-crw", "/v1/scrape") in calls          # read again, not served from the cache
+
+
+async def test_ocr_stopped_at_the_page_cap_is_cached(fake_ocr):
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_scanned,
+              **camofox_routes(snapshot="", url=DOJ, evaluate=pdf_evaluate())}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(ocr_max_pages=1), c)
+        page = await f.fetch(DOJ)
+        assert page.ok and page.partial and not page.interrupted
+        calls.clear()
+        again = await f.fetch(DOJ)
+    assert calls == [] and again.markdown == page.markdown
