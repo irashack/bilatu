@@ -205,7 +205,7 @@ class Tavily:
         if exclude:
             rows = [r for r in rows if not _host_matches(r["url"], exclude)]
         if include and prefer:
-            rows.sort(key=lambda r: 0 if _host_matches(r["url"], include) else 1)
+            rows = sorted(rows, key=lambda r: 0 if _host_matches(r["url"], include) else 1)
         rows = rows[:max_results]
 
         n = max(1, len(rows))

@@ -192,3 +192,24 @@ def test_live_engine_markup(name):
     first = max(r.text.find("kernel.org"), 0)
     assert r.status_code == 200 and len(rows) >= 3, r.text[max(0, first - 2500):first + 1500]
     assert any("kernel.org" in row["url"] for row in rows)
+
+
+def test_fresh_search_reads_the_engines_again():
+    """`fresh` reaches the lane search: a changed results page shows up at once, not after the
+    page cache's 15 minutes."""
+    pages = dict(ENGINE_PAGES)
+    state = state_with({("pia-crw", "/v1/scrape"): crw_engines(pages)}, degoog=None, lane_search=("yahoo",))
+    assert asyncio.run(state.search("linux kernel", 8))[1]["url"] == "https://en.wikipedia.org/wiki/Linux_kernel"
+    pages["search.yahoo.com"] = YAHOO.replace("https://en.wikipedia.org/wiki/Linux_kernel", "https://kernel.example/")
+    assert asyncio.run(state.search("linux kernel", 8))[1]["url"] == "https://en.wikipedia.org/wiki/Linux_kernel"
+    assert asyncio.run(state.search("linux kernel", 8, fresh=True))[1]["url"] == "https://kernel.example/"
+
+
+def test_cached_search_rows_cannot_be_changed_by_a_caller():
+    state = state_with({("pia-crw", "/v1/scrape"): crw_engines(ENGINE_PAGES)}, degoog=None, lane_search=("yahoo",))
+    asyncio.run(state.search("linux kernel", 8))
+    rows = asyncio.run(state.search("linux kernel", 8))                 # from the cache
+    rows.reverse()
+    rows[0]["title"] = "edited"
+    again = asyncio.run(state.search("linux kernel", 8))
+    assert again[0]["url"] == "https://www.kernel.org/" and "edited" not in [r["title"] for r in again]

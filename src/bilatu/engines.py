@@ -134,11 +134,11 @@ class LaneSearch:
     def __init__(self, fetcher: Fetcher, engines: tuple[str, ...] | list[str], timeout: float):
         self.fetcher, self.engines, self.timeout = fetcher, list(engines), timeout
 
-    async def _engine(self, name: str, query: str) -> list[dict]:
+    async def _engine(self, name: str, query: str, fresh: bool = False) -> list[dict]:
         template, parse = ENGINES[name]
         try:
-            page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True),
-                                          self.timeout)
+            page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True,
+                                                             fresh=fresh), self.timeout)
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             log.info("lane search %s failed: %s", name, type(exc).__name__)
             return []
@@ -150,10 +150,11 @@ class LaneSearch:
             log.info("lane search %s: a results page with no results (%d chars)", name, len(page.raw))
         return rows
 
-    async def search(self, query: str, kind: str = "web") -> list[dict]:
+    async def search(self, query: str, kind: str = "web", fresh: bool = False) -> list[dict]:
+        """`fresh`: read the results pages again rather than from the page cache."""
         if kind != "web" or not self.engines:
             return []
-        return merge(list(await asyncio.gather(*(self._engine(name, query) for name in self.engines))))
+        return merge(list(await asyncio.gather(*(self._engine(name, query, fresh) for name in self.engines))))
 
 
 class SearchDegraded(RuntimeError):

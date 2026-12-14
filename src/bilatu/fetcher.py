@@ -4,6 +4,7 @@ Each site remembers the lane that last got through, so later fetches go there fi
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import html
 import json
 import logging
@@ -108,7 +109,8 @@ class Fetcher:
         url = await check_target(url, self.cfg.allow_private_targets)
         key = ("raw" if raw else "md", url)
         if not fresh and (hit := self.cache.get(key)) is not None:
-            return hit
+            # A copy: a caller that sets a note or edits `tried` must not edit the cached page.
+            return dataclasses.replace(hit, tried=list(hit.tried))
         site = site_of(url)
         tried: list[str] = []
         causes: list[str] = []      # why each failed step failed (step_cause)

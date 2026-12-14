@@ -8,6 +8,8 @@ import httpx
 import pytest
 import uvicorn
 
+from starlette.testclient import TestClient
+
 from bilatu import server
 from test_bilatu import cfg, crw_ok, transport
 
@@ -201,3 +203,18 @@ def test_map_bad_or_too_many_patterns_are_400s(app):
                      {"select_paths": ["a" * 201]}):
             r = c.post("/map", json={"url": "https://docs.example/", **body}, headers=auth)
             assert r.status_code == 400, (body, r.text)
+
+
+def test_prefer_does_not_reorder_the_cached_results(app):
+    """include_domains_mode=prefer sorts its own copy: a later prefer search (the same cache entry)
+    keeps the engines' order for the rest, not the previous caller's preferred order."""
+    with TestClient(app) as c:
+        headers = {"Authorization": "Bearer tvly-bilatu-123"}
+
+        def prefer(domain):
+            body = {"query": "hedgehog", "include_domains": [domain], "include_domains_mode": "prefer"}
+            return [r["url"] for r in c.post("/search", json=body, headers=headers).json()["results"]]
+        assert prefer("pinterest.com")[0] == "https://pinterest.com/h"
+        assert prefer("pinterest.com")[0] == "https://pinterest.com/h"      # from the cache
+        assert prefer("hedgehogs.example") == ["https://www.hedgehogs.example/diet",
+                                               "https://en.wikipedia.org/wiki/Hedgehog", "https://pinterest.com/h"]
