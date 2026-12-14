@@ -52,6 +52,28 @@ LOGIN_WALL_CHARS = 1200
 # A password box alone is a weaker sign (a site's header may carry one): a shorter page only.
 LOGIN_FORM_CHARS = 600
 BLOCK_STATUS = {401, 403, 407, 429, 503}
+
+# Why a fetch failed, as callers see it (`reason`). Only SITE_BLOCKED means the site refused
+# Bilatu; the retryable ones are Bilatu's own side, and asking again later may well work.
+SITE_BLOCKED = "site_blocked"
+BACKEND_BUSY = "backend_busy"
+TIMEOUT = "timeout"
+BACKEND_UNAVAILABLE = "backend_unavailable"
+FAILED = "failed"             # a step failed and nothing says whose fault it was
+RETRYABLE = frozenset({BACKEND_BUSY, TIMEOUT, BACKEND_UNAVAILABLE})
+# A backend saying it has no browser or worker free (trawl: "Browser pool saturated, retry shortly").
+BUSY_WORDS = re.compile(r"saturat|pool (?:is )?(?:busy|full|exhausted)|retry shortly|too busy|"
+                        r"no (?:free|available|idle) (?:browser|worker|slot)", re.I)
+# trawl's own words for a site that refused every one of its tiers (a challenge, a 403, a captcha).
+TRAWL_REFUSED = re.compile(r"tiers? exhausted|http-(?:401|403|407|429|503)\b|captcha|challenge|anti-?bot|"
+                           r"cloudflare|blocked|access denied", re.I)
+TIMEOUT_WORDS = re.compile(r"\btime(?:d)? ?out\b|timeout", re.I)
+
+
+def backend_busy(http_status: int, target_status: int, message: str) -> bool:
+    """The backend itself (not the site) is busy: it answered 429 or 503 without a status of the
+    site's, or said so in words."""
+    return (http_status in (429, 503) and not target_status) or bool(BUSY_WORDS.search(message))
 # A page whose readable text is shorter than this came back empty, whatever its status said.
 MIN_CONTENT_CHARS = 64
 
@@ -69,8 +91,10 @@ class Page:
     error: str = ""
     tried: list[str] = field(default_factory=list)
     title: str = ""
-    # Why a failure is not a refusal ("pdf_scanned": a PDF with no text layer; "needs_render": an
-    # app shell, banner or CSS that a full browser may render), or "" for a refusal.
+    # Why it failed: "pdf_scanned" (a PDF with no text layer), "needs_render" (an app shell,
+    # banner or CSS that a full browser may render), or one of SITE_BLOCKED, BACKEND_BUSY, TIMEOUT,
+    # BACKEND_UNAVAILABLE, FAILED. On one step "" with `blocked` set is the site refusing; the
+    # fetch's final answer always carries one (Fetcher.summarize).
     reason: str = ""
     # What was done to get the text, for the caller ("no text layer, OCR'd (9 of 9 pages)").
     note: str = ""
@@ -288,6 +312,10 @@ class Crw:
             # The PDF downloaded, but it is page images with no text: not a refusal.
             page.reason = "pdf_scanned"
             return page
+        target = _int(meta.get("statusCode")) or _int(meta.get("status_code"))
+        if error and backend_busy(r.status_code, target, error):
+            page.reason = BACKEND_BUSY
+            return page
         page.blocked = looks_blocked(status, page.markdown or page.raw, error)
         if page.blocked:
             page.error = page.error or f"blocked ({status})"
@@ -385,7 +413,14 @@ class Trawl:
         title = html_title(html)
         page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
                     landed=str(d.get("url") or ""))
-        page.blocked = bool(error) or looks_blocked(status, html)
+        target = _int(d.get("statusCode")) or _int(d.get("status"))
+        if error and backend_busy(r.status_code, target, error):
+            # trawl's browser pool is full: Bilatu is busy, the site said nothing.
+            page.reason = BACKEND_BUSY
+            return page
+        page.blocked = looks_blocked(status, html, error) or bool(TRAWL_REFUSED.search(error))
+        if error and not page.blocked:
+            page.reason = TIMEOUT if TIMEOUT_WORDS.search(error) else FAILED
         if page.blocked:
             page.error = page.error or f"blocked ({status})"
         return page

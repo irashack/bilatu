@@ -17,7 +17,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import Crw, html_text, judge
+from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, judge
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
@@ -163,7 +163,14 @@ class Tavily:
         except asyncio.TimeoutError:
             raise TavilyError(504, f"timed out after {timeout:g} seconds")
         if not page.ok:
-            raise TavilyError(502, page.error or "no lane returned the page")
+            # The reason first (site_blocked, backend_busy, timeout...): only the first means the
+            # site refused; the retryable ones are Bilatu's side.
+            why = page.error or "no lane returned the page"
+            if page.reason in RETRYABLE:
+                why = f"{page.reason} (Bilatu's side, retry shortly): {why}"
+            elif page.reason:
+                why = f"{page.reason}: {why}"
+            raise TavilyError(503 if page.reason == BACKEND_BUSY else 502, why)
         markdown = page.markdown or html_text(page.raw)
         return (_as_text(markdown) if fmt == "text" else markdown), _images(markdown, page.url)
 

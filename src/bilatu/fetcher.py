@@ -16,7 +16,8 @@ from pathlib import Path
 import httpx
 
 from . import boilerplate, ocr, reddit, sites, stackexchange, youtube
-from .backends import (Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
+from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, RETRYABLE, SITE_BLOCKED, TIMEOUT,
+                       Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
                        snapshot_markdown)
 from .htmlmd import html_markdown
 from .tidy import tidy
@@ -110,13 +111,14 @@ class Fetcher:
             return hit
         site = site_of(url)
         tried: list[str] = []
+        causes: list[str] = []      # why each failed step failed (step_cause)
         last: Page | None = None
         limit = self.cfg.fetch_deadline
         deadline = time.monotonic() + limit
 
         def out_of_time(what: str) -> Page:
             tried.append(f"{what}: out of time ({limit:g} s for the whole fetch)")
-            return Page(url, error=f"ran out of time after {limit:g} s", tried=tried)
+            return Page(url, error=f"ran out of time after {limit:g} s", tried=tried, reason=TIMEOUT)
 
         try:
             turn = await asyncio.wait_for(self.pacer(site), max(0.0, deadline - time.monotonic()))
@@ -151,6 +153,7 @@ class Fetcher:
                 page = await self._try_browser(url, tried, deadline, remembered=True)
                 if page.ok:
                     return self._browser_success(page, key, site, tried)
+                causes.append(step_cause(page))
             elif first is not None:
                 lane, tool = first
                 steps = [first] + [s for s in steps if s != first]
@@ -171,12 +174,14 @@ class Fetcher:
                     if cap >= left:
                         return out_of_time(f"{lane.name}/{tool}")
                     # This step's own cap: the next step gets its turn.
-                    page = Page(url, error=f"no answer in {cap:g} s")
+                    page = Page(url, error=f"no answer in {cap:g} s", reason=TIMEOUT)
                 # A redirect to a private address: refuse, and ask no other lane.
                 await check_landing(page.landed, self.cfg.allow_private_targets)
                 mark = " (worked last time)" if i == 1 and first is not None and (lane, tool) == first else ""
                 tried.append(f"{lane.name}/{tool}{mark}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
                 last = page
+                if not page.ok:
+                    causes.append(step_cause(page))
                 if page.ok:
                     return self._success(page, lane, key, site, tried, tool)
                 if page.reason == "pdf_scanned":
@@ -193,6 +198,7 @@ class Fetcher:
                 page = await self._try_browser(url, tried, deadline)
                 if page.ok:
                     return self._browser_success(page, key, site, tried)
+                causes.append(step_cause(page))
         if last is None:
             return Page(url, error="no lane has a tool configured", tried=tried)
         if last.reason == "pdf_scanned":
@@ -200,6 +206,10 @@ class Fetcher:
         last.tried = tried
         if not last.error:
             last.error = "no lane returned the page"
+        final = summarize(causes)
+        last.blocked = final == SITE_BLOCKED
+        # needs_render is the more useful word for a site refusal that was an unrendered shell.
+        last.reason = "needs_render" if last.blocked and last.reason == "needs_render" else final
         return last
 
     def _success(self, page: Page, lane: Lane, key, site: str, tried: list[str], tool: str = "") -> Page:
@@ -228,15 +238,16 @@ class Fetcher:
             left = left / 2
         if left < 5:
             tried.append(f"camofox/browser{mark}: out of time")
-            return Page(url, error="out of time")
+            return Page(url, error="out of time", reason=TIMEOUT)
         try:
             page = await asyncio.wait_for(self._browser(url), left)
         except asyncio.TimeoutError:
-            page = Page(url, error=f"no answer in {left:.0f} s")
+            page = Page(url, error=f"no answer in {left:.0f} s", reason=TIMEOUT)
         except TargetRefused:
             raise
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"))
+            page = Page(url, error=_scrub(f"camofox unreachable: {type(exc).__name__}"),
+                        reason=BACKEND_BUSY if _busy_status(exc) else BACKEND_UNAVAILABLE)
         tried.append(f"camofox/browser{mark}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
         return page
 
@@ -546,12 +557,14 @@ class Fetcher:
                     if readable_chars(plain) > chars:
                         page.markdown = plain
         except (httpx.HTTPError, OSError) as exc:
-            return Page(url, error=_scrub(f"{lane.name}/{tool} unreachable: {type(exc).__name__}"))
+            return Page(url, error=_scrub(f"{lane.name}/{tool} unreachable: {type(exc).__name__}"),
+                        reason=TIMEOUT if isinstance(exc, httpx.TimeoutException) else BACKEND_UNAVAILABLE)
         except TargetRefused:
             raise
         except (ValueError, TypeError, AttributeError) as exc:
-            # An answer of an unexpected shape fails this step; the next tool or lane still runs (#6002).
-            return Page(url, error=f"{lane.name}/{tool} sent an answer bilatu could not read: {type(exc).__name__}")
+            # An answer of an unexpected shape fails this step; the next tool or lane still runs.
+            return Page(url, error=f"{lane.name}/{tool} sent an answer bilatu could not read: {type(exc).__name__}",
+                        reason=BACKEND_UNAVAILABLE)
         if not raw and not page.blocked and not page.error:
             page.markdown = tidy(page.markdown)
         return self._judged(page, raw)
@@ -575,3 +588,29 @@ class Fetcher:
 def html_to_text(html: str) -> str:
     """A plain-text fallback for trawl's HTML (crw already returns markdown)."""
     return html_text(html)
+
+
+def step_cause(page: Page) -> str:
+    """Why one failed step failed: Bilatu's side (busy, timeout, unavailable), the site refusing
+    (a refusal, a challenge, an empty shell), or unknown."""
+    if page.reason in RETRYABLE or page.reason == FAILED:
+        return page.reason
+    if page.blocked:
+        return SITE_BLOCKED
+    return FAILED
+
+
+def summarize(causes: list[str]) -> str:
+    """The fetch's reason from its steps' causes. `site_blocked` only when the site refused every
+    step: with a step lost to Bilatu's own side, trying again later may work, so that is the
+    answer (busy first, then timeout, then an unreachable backend)."""
+    if causes and all(c == SITE_BLOCKED for c in causes):
+        return SITE_BLOCKED
+    for reason in (BACKEND_BUSY, TIMEOUT, BACKEND_UNAVAILABLE):
+        if reason in causes:
+            return reason
+    return FAILED
+
+
+def _busy_status(exc: Exception) -> bool:
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503)

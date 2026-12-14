@@ -123,6 +123,11 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 - **Manners.** One request at a time per site, with a minimum interval between requests. Pages and
   searches are cached (`fresh` skips the cache). Crawls obey robots.txt. A refusal comes back as a refusal and is never
   retried in a loop.
+- **Why a fetch failed.** A failed fetch has a `reason`: `site_blocked` (`blocked: true`) only when
+  the site refused every exit and tool; `backend_busy`, `timeout` or `backend_unavailable`
+  (`retryable: true`) when the cause was Bilatu's own side, such as a browser pool with no free
+  browser, so asking again shortly may work; `failed` when nothing says whose fault it was. REST
+  answers 503 with `Retry-After` for `backend_busy`, 504 for `timeout`, 502 otherwise.
 - **Safety.** Targets that resolve to private, loopback or link-local addresses are refused, and
   so is a page whose redirects or browser navigation end on one. The backends resolve names
   themselves, so a name that changes its answer between Bilatu's check and the backend's fetch
@@ -223,7 +228,7 @@ REST (for apps):
 | Endpoint | Returns |
 |---|---|
 | `GET /v1/search?q=` | JSON results (`&fresh=1` skips the cache), or `degraded` and `error` with status 503 when every search backend failed or found nothing |
-| `GET /v1/fetch?url=` | JSON with `markdown`, or `blocked`/`error`/`tried` and status 502 |
+| `GET /v1/fetch?url=` | JSON with `markdown`, or `blocked`/`reason`/`error`/`tried` and status 502 (503 when Bilatu's backends are busy, 504 out of time) |
 | `GET /v1/raw?url=` | The page as the site sent it, with its content type. A feed reader can subscribe to `…/v1/raw?url=<feed>` |
 | `GET /healthz` | Liveness, no token; `search` is the last search's outcome |
 | `GET /metrics` | Prometheus counters, no token |
@@ -297,7 +302,7 @@ fc.scrape("https://example.org", formats=["markdown"])
 Errors use Firecrawl's shape (`{"success": false, "error": ...}`): 400 for a bad request or a
 refused address, 401, 403 when every lane was refused (a blocked page), 408 when it ran out of
 time, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
-lane returned the page, 503 when every search backend failed or found nothing (a v2 search for
+lane returned the page, 503 (with `Retry-After`) when Bilatu's fetch backends are busy or every search backend failed or found nothing (a v2 search for
 `web` and `news` where only one found something answers with it and a `warning`). The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
 counterpart for (`screenshot`, `json`, `summary` and the like) and page
 `actions` are accepted and left out, with a `warning`; usage is reported as zero credits.

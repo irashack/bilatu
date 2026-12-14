@@ -15,7 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__
-from .backends import Camofox, Crw, Degoog, SearXNG
+from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, SearXNG
 from .config import Config
 from .engines import LaneSearch, SearchDegraded
 from .metrics import Metrics
@@ -29,7 +29,8 @@ log = logging.getLogger("bilatu")
 INSTRUCTIONS = """Bilatu searches the web and reads pages for you.
 - search: find pages; returns titles, URLs and snippets from several engines.
 - fetch: pass query (your question) and max_chars (e.g. 8000) for relevant sections in page order. It tries several exits and tools; when a site refuses every
-  one, the result says so - do not retry it in a loop, use another source.
+  one, the result says blocked - do not retry it in a loop, use another source. `retryable: true`
+  (backend busy, timeout) is Bilatu's side, not the site: try again shortly.
 - crawl / map_site: several pages of one site, or its list of links (robots.txt is obeyed).
 - browse_*: a real browser for pages that need clicks or typing; element refs (e12) come from the
   snapshot. Close tabs when done.
@@ -197,6 +198,28 @@ def _load_tokens(path: str | None) -> dict[str, str]:
     return tokens
 
 
+def failure_fields(page) -> dict:
+    """A failed fetch, the same on every interface: `blocked` only when the site refused every
+    step; `reason` says why; `retryable` when the cause was Bilatu's side (busy, a timeout, a
+    backend it could not reach), so asking again later may work."""
+    out = {"blocked": page.blocked, "error": page.error, "tried": page.tried}
+    if page.reason:
+        out["reason"] = page.reason
+    if page.reason in RETRYABLE:
+        out["retryable"] = True
+    return out
+
+
+def failure_response(page, body: dict) -> JSONResponse:
+    """REST status for a failed fetch: 503 with Retry-After when Bilatu's backends are busy, 504
+    when it ran out of time, 502 otherwise."""
+    if page.reason == BACKEND_BUSY:
+        return JSONResponse(body, status_code=503, headers={"Retry-After": "30"})
+    if page.reason == TIMEOUT:
+        return JSONResponse(body, status_code=504)
+    return JSONResponse(body, status_code=502)
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + f"\n\n[truncated: {len(text) - limit} more characters]"
 
@@ -262,8 +285,10 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     @mcp.tool(description="Pass query (the question you are reading the page for) and max_chars (e.g. 8000) "
                           "to return only the sections that answer it, in page order, with gaps marked. "
                           "Without a query, max_chars keeps the start and end of the page. "
-                          "Read one web page as markdown. `fresh` skips the cache. When every exit is "
-                          "refused the result says blocked: use another source instead of retrying. "
+                          "Read one web page as markdown. `fresh` skips the cache. When the site refused "
+                          "every exit the result says blocked (reason site_blocked): use another source "
+                          "instead of retrying. reason backend_busy, timeout or backend_unavailable "
+                          "(retryable: true) is Bilatu's side, not the site: try again shortly. "
                           "A scanned PDF is read with OCR (`note` says so); when that fails, `reason` "
                           "is pdf_scanned, not blocked. "
                           "toc=true lists the headings with section ids; section=\"s3\" (or a heading) "
@@ -286,9 +311,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             out.update(view_fields(page, query, max_chars, toc, section, list(must_contain or []),
                                    min(30000, cfg.max_chars)))
         else:
-            out.update(blocked=page.blocked, error=page.error, tried=page.tried)
-            if page.reason:
-                out["reason"] = page.reason
+            out.update(failure_fields(page))
         return out
 
     @mcp.tool(description="Crawl a site from `url`: up to `limit` pages, `depth` links deep, as markdown. Obeys robots.txt.")
@@ -421,10 +444,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             body.update(view_fields(page, query, limit, params.get("toc") in ("1", "true"),
                                     params.get("section", ""), phrases, 0))
             return JSONResponse(body)
-        body.update(blocked=page.blocked, error=page.error, tried=page.tried)
-        if page.reason:
-            body["reason"] = page.reason
-        return JSONResponse(body, status_code=502)
+        body.update(failure_fields(page))
+        return failure_response(page, body)
 
     @mcp.custom_route("/v1/raw", methods=["GET"])
     async def rest_raw(request: Request) -> Response:
@@ -435,9 +456,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         except TargetRefused as exc:
             return JSONResponse({"url": url, "error": str(exc)}, status_code=400)
         if not page.ok:
-            return JSONResponse({"url": page.url, "blocked": page.blocked, "error": page.error,
-                                 "tried": page.tried, **({"reason": page.reason} if page.reason else {})},
-                                status_code=502)
+            return failure_response(page, {"url": page.url, **failure_fields(page)})
         from .backends import sniff_type
         body = page.raw or page.markdown
         # The site's own bytes under Bilatu's origin: never sniffed, and sandboxed if a browser

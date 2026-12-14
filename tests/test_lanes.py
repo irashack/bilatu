@@ -188,7 +188,8 @@ async def test_trawl_error_status_is_a_failed_step(tmp_path):
 async def test_trawl_error_status_parses():
     async with httpx.AsyncClient(transport=transport({("t", "/scrape"): trawl_saturated}, [])) as c:
         page = await Trawl("http://t", c).scrape("https://en.wikipedia.org/wiki/Trawling")
-    assert page.blocked and not page.ok and page.status == 429
+    # trawl's own pool is full: Bilatu is busy, the site refused nothing.
+    assert not page.blocked and not page.ok and page.status == 429 and page.reason == "backend_busy"
     assert page.error == "Browser pool saturated, retry shortly"
 
 
