@@ -248,6 +248,35 @@ def sniff_type(body: str, declared: str = "") -> str:
     return "text/html; charset=utf-8"
 
 
+def search_rows(payload, engines: str) -> list[dict]:
+    """A search API's `results` as Bilatu's rows. A malformed row (not an object, no http(s) URL)
+    is skipped, odd field types are coerced, and only an answer that is not an object at all is
+    an error (ValueError), so one bad row never costs the whole answer or the fallback."""
+    if not isinstance(payload, dict):
+        raise ValueError("the search answer is not an object")
+    rows = payload.get("results")
+    out: list[dict] = []
+    for x in rows if isinstance(rows, list) else []:
+        if not isinstance(x, dict):
+            continue
+        url = x.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        names = x.get(engines)
+        if isinstance(names, str):
+            names = [names]
+        elif not isinstance(names, list):
+            names = [x["engine"]] if isinstance(x.get("engine"), str) else []
+        out.append({"title": _text(x.get("title")), "url": url,
+                    "snippet": _text(x.get("snippet")) or _text(x.get("content")),
+                    "engines": [n for n in names if isinstance(n, str)]})
+    return out
+
+
+def _text(value) -> str:
+    return str(value) if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+
+
 class Degoog:
     def __init__(self, base: str, client: httpx.AsyncClient):
         self.base, self.client = base.rstrip("/"), client
@@ -256,10 +285,7 @@ class Degoog:
         r = await self.client.get(f"{self.base}/api/search", params={"q": query, "type": kind},
                                   headers={"Accept": "application/json"}, timeout=45)
         r.raise_for_status()
-        rows = r.json().get("results") or []
-        return [{"title": str(x.get("title", "")), "url": str(x.get("url", "")),
-                 "snippet": str(x.get("snippet") or x.get("content") or ""),
-                 "engines": list(x.get("sources") or [])} for x in rows if x.get("url")]
+        return search_rows(r.json(), "sources")
 
 
 class SearXNG:
@@ -277,11 +303,7 @@ class SearXNG:
                                           "categories": self.CATEGORIES.get(kind, "general")},
                                   headers={"Accept": "application/json"}, timeout=45)
         r.raise_for_status()
-        rows = r.json().get("results") or []
-        return [{"title": str(x.get("title", "")), "url": str(x.get("url", "")),
-                 "snippet": str(x.get("content") or x.get("snippet") or ""),
-                 "engines": list(x.get("engines") or ([x["engine"]] if x.get("engine") else []))}
-                for x in rows if x.get("url")]
+        return search_rows(r.json(), "engines")
 
 
 class Crw:

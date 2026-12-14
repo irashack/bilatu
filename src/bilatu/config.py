@@ -91,8 +91,12 @@ class Config:
     # engines' own results pages, read through the lanes and parsed ("duckduckgo", "yahoo").
     # Free, no API key. Empty: off.
     lane_search: tuple[str, ...] = ("duckduckgo", "yahoo")
-    # Seconds one engine's results page may take, lanes and pacing included.
+    # Seconds one engine's results page may take, lanes and pacing included. Within it, a lane's
+    # step leaves time for the next lane rather than taking it all.
     lane_search_timeout: float = 25.0
+    # Seconds one search may take in all, across Degoog, SearXNG and the lane search. A backend
+    # with another after it gets at most half of what is left, so the fallback always gets a turn.
+    search_deadline: float = 60.0
     camofox: str | None = None
     # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
     camofox_key_file: str | None = None

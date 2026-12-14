@@ -3,6 +3,7 @@ all-empty answer is an error, not a success with no results."""
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 
 import httpx
@@ -213,3 +214,69 @@ def test_cached_search_rows_cannot_be_changed_by_a_caller():
     rows[0]["title"] = "edited"
     again = asyncio.run(state.search("linux kernel", 8))
     assert again[0]["url"] == "https://www.kernel.org/" and "edited" not in [r["title"] for r in again]
+
+
+class SlowTransport(httpx.AsyncBaseTransport):
+    """Routes by (host, path); a route may be a coroutine function (to sleep)."""
+
+    def __init__(self, routes):
+        self.routes = routes
+
+    async def handle_async_request(self, request):
+        fn = self.routes.get((request.url.host, request.url.path))
+        if fn is None:
+            return httpx.Response(404, json={"error": "no route"})
+        out = fn(request)
+        return await out if asyncio.iscoroutine(out) else out
+
+
+def slow_state(routes, **kw):
+    _, state = server.build(cfg(**kw))
+    state.client = httpx.AsyncClient(transport=SlowTransport(routes))
+    state.fetcher.client = state.client
+    return state
+
+
+def test_malformed_rows_are_skipped_not_fatal():
+    def degoog(req):
+        return httpx.Response(200, json={"results": [{"url": 5}, "not a row", {"url": "javascript:x"},
+                                                     {"title": {"x": 1}, "url": "https://ok.example/",
+                                                      "sources": "Bing", "snippet": None}]})
+    state = state_with({("degoog", "/api/search"): degoog})
+    assert asyncio.run(state.search("q", 8)) == [{"title": "", "url": "https://ok.example/", "snippet": "",
+                                                  "engines": ["Bing"]}]
+
+
+def test_a_malformed_answer_falls_back_to_searxng():
+    routes = {("degoog", "/api/search"): lambda r: httpx.Response(200, json=["not", "an", "object"]),
+              ("searxng", "/search"): lambda r: httpx.Response(200, json={"results": [
+                  {"title": "Kernel", "url": "https://www.kernel.org/", "content": "k", "engine": "brave"}]})}
+    state = state_with(routes, searxng="http://searxng")
+    rows = asyncio.run(state.search("linux kernel", 8))
+    assert rows[0]["url"] == "https://www.kernel.org/" and rows[0]["engines"] == ["brave"]
+    assert state.metrics.get("bilatu_search_backend_answers_total", backend="degoog", result="failed") == 1
+
+
+def test_a_slow_first_backend_leaves_time_for_the_fallback():
+    async def degoog(req):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"results": []})
+    routes = {("degoog", "/api/search"): degoog,
+              ("searxng", "/search"): lambda r: httpx.Response(200, json={"results": [
+                  {"title": "Kernel", "url": "https://www.kernel.org/", "content": "k"}]})}
+    state = slow_state(routes, searxng="http://searxng", search_deadline=2.0)
+    started = time.monotonic()
+    rows = asyncio.run(state.search("linux kernel", 8))
+    assert rows[0]["url"] == "https://www.kernel.org/" and time.monotonic() - started < 2.5
+
+
+def test_a_slow_first_lane_leaves_time_for_the_next():
+    """One engine page within lane_search_timeout: the first lane's crw step gets part of it, not
+    all of it, so a healthy second lane is still tried."""
+    async def stuck(req):
+        await asyncio.sleep(10)
+        return httpx.Response(504)
+    routes = {("pia-crw", "/v1/scrape"): stuck, ("nord-crw", "/v1/scrape"): crw_engines(ENGINE_PAGES)}
+    state = slow_state(routes, degoog=None, lane_search=("duckduckgo",), lane_search_timeout=3.0)
+    rows = asyncio.run(state.search("linux kernel", 8))
+    assert rows[0]["url"] == "https://www.kernel.org/"

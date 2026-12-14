@@ -344,12 +344,15 @@ searxng = "http://searxng:8080"   # SearXNG's JSON API (format=json enabled); th
 lane_search = ["duckduckgo", "yahoo"]   # engines' results pages read through the lanes, after degoog
                                          # and searxng (the default; [] turns it off)
 lane_search_timeout = 25       # seconds one engine's results page may take
+search_deadline = 60           # seconds one search may take across all backends; a backend with a
+                               # fallback after it gets at most half of what is left
 changes_dir = "/data/changes"  # Firecrawl change tracking's snapshots (default: beside state_file)
 camofox = "http://camofox:9377"
 camofox_key_file = "/run/secrets/camofox-key"   # camofox-browser's API key, sent as a Bearer token
 per_domain_interval = 2.0      # seconds between requests to one site
 fetch_cache_ttl = 900
-fetch_deadline = 90            # seconds one fetch may take in all; then a refusal saying so
+fetch_deadline = 90            # seconds one fetch may take in all; then a refusal saying so.
+                               # A step with steps after it leaves them half of what is left (up to 15 s)
 ladder = "crw-first"           # every lane's crw, then every lane's trawl ("lane-first": lane by lane)
 crw_timeout = 40               # seconds one step may take before the next step's turn
 trawl_timeout = 45
