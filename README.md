@@ -315,7 +315,10 @@ counterpart for (`screenshot`, `json`, `summary` and the like) and page
 `changeTracking` and `changeTrackingOptions`) reads the page fresh, compares its markdown with
 the last tracked scrape of that URL and answers `changeTracking` with `previousScrapeAt`,
 `changeStatus` (`new`, `same`, `changed`, or `removed` when it now answers 404 or 410) and, in
-`git-diff` mode, `diff.text` and `diff.json` as Firecrawl gives them. History is kept per token
+`git-diff` mode, `diff.text` and `diff.json` as Firecrawl gives them. Same or changed is decided
+on the whole page (a hash of its normalized markdown); the copy kept for the next diff stops at
+`max_chars`, and when either side was longer the answer adds `diffIncomplete: true`, since the
+change may lie past what the diff shows. History is kept per token
 and `tag`, in `changes_dir` (by default a `changes` directory beside `state_file`): each token
 keeps its 1,000 most recently scraped pages, and a page not scraped for 90 days is forgotten (its
 next scrape is `new`). `visibility` is always `visible`, and `json` mode (a language model's field comparison)

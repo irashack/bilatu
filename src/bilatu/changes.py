@@ -50,6 +50,11 @@ def _normal(markdown: str) -> list[str]:
     return lines
 
 
+def page_hash(markdown: str) -> str:
+    """The whole normalized page's hash: what decides whether it changed."""
+    return hashlib.sha256("\n".join(_normal(markdown)).encode()).hexdigest()
+
+
 def git_diff(before: str, after: str) -> dict:
     """Firecrawl's `diff`: `text` like git diff's hunks, `json` as files, chunks and changes."""
     old, new = _normal(before), _normal(after)
@@ -187,12 +192,21 @@ class Snapshots:
             out["changeStatus"] = "removed" if previous and not previous.get("gone") else ("same" if previous else "new")
             self.put(key, {"at": now, "markdown": previous["markdown"] if previous else "", "gone": True}, owner)
             return out
-        markdown = markdown[: self.max_chars]
+        # The whole page decides "same" or "changed" (its hash); only the kept copy, which the
+        # next diff is made from, is bounded by max_chars.
+        digest = page_hash(markdown)
+        kept, truncated = markdown[: self.max_chars], len(markdown) > self.max_chars
         if previous is None or previous.get("gone"):
             out["changeStatus"] = "new" if previous is None else "changed"
+        elif previous.get("hash"):
+            out["changeStatus"] = "same" if previous["hash"] == digest else "changed"
         else:
-            out["changeStatus"] = "same" if _normal(previous["markdown"]) == _normal(markdown) else "changed"
+            # A snapshot from before hashes were kept: compare what it holds.
+            out["changeStatus"] = "same" if _normal(previous["markdown"]) == _normal(kept) else "changed"
         if out["changeStatus"] == "changed" and "git-diff" in options["modes"]:
-            out["diff"] = git_diff(previous["markdown"] if previous else "", markdown)
-        self.put(key, {"at": now, "markdown": markdown}, owner)
+            out["diff"] = git_diff(previous["markdown"] if previous else "", kept)
+            if truncated or (previous and previous.get("truncated")):
+                # The change may lie past the kept part: the diff can be empty or partial.
+                out["diffIncomplete"] = True
+        self.put(key, {"at": now, "markdown": kept, "hash": digest, "truncated": truncated}, owner)
         return out
