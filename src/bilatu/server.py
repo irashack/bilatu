@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import logging
@@ -64,17 +65,17 @@ class State:
         key = ("search", query, limit, kind)
         if not fresh and (hit := self.search_cache.get(key)) is not None:
             timing["cache"] = 1
-            return hit
+            return copy.deepcopy(hit)   # a caller that sorts or edits its rows must not edit the cache
         from .rerank import rerank
         want = max(limit, self.cfg.rerank_candidates) if self.reranker else limit
         t0 = time.monotonic()
-        rows = (await self.search_backends(query, kind))[:want]
+        rows = (await self.search_backends(query, kind, fresh))[:want]
         t1 = time.monotonic()
         rows = (await rerank(self.reranker, query, rows, self.cfg.rerank_timeout))[:limit]
         t2 = time.monotonic()
         timing.update(backend=round((t1 - t0) * 1000), rerank=round((t2 - t1) * 1000))
         log.info("search: backend %d ms (%d results), rerank %d ms", timing["backend"], len(rows), timing["rerank"])
-        self.search_cache.put(key, rows, self.cfg.search_cache_ttl)   # never empty: that raises
+        self.search_cache.put(key, copy.deepcopy(rows), self.cfg.search_cache_ttl)   # never empty: that raises
         return rows
 
     def authorized(self, token: str) -> str | None:
@@ -89,10 +90,11 @@ class State:
                 return name
         return None
 
-    async def search_backends(self, query: str, kind: str) -> list[dict]:
+    async def search_backends(self, query: str, kind: str, fresh: bool = False) -> list[dict]:
         """Degoog's native API, then SearXNG's JSON API, then the lane search (engines' own results
         pages read through the lanes), in that order: the first that answers with results wins.
-        When none does, raises SearchDegraded: an all-empty answer is a failure, not "no matches"."""
+        When none does, raises SearchDegraded: an all-empty answer is a failure, not "no matches".
+        `fresh` reaches the lane search too, which otherwise reads results pages from the page cache."""
         backends = [(name, b) for name, b in (
             ("degoog", self.cfg.degoog and Degoog(self.cfg.degoog, self.client)),
             ("searxng", self.cfg.searxng and SearXNG(self.cfg.searxng, self.client)),
@@ -103,7 +105,8 @@ class State:
         outcomes: list[tuple[str, str]] = []
         for i, (name, backend) in enumerate(backends):
             try:
-                rows = await backend.search(query, kind)
+                rows = await (backend.search(query, kind, fresh=fresh) if name == "lanes"
+                              else backend.search(query, kind))
             except (httpx.HTTPError, ValueError) as exc:
                 log.warning("%s search failed: %s", name, type(exc).__name__)
                 self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result="failed")
