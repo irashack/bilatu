@@ -134,11 +134,15 @@ class LaneSearch:
     def __init__(self, fetcher: Fetcher, engines: tuple[str, ...] | list[str], timeout: float):
         self.fetcher, self.engines, self.timeout = fetcher, list(engines), timeout
 
-    async def _engine(self, name: str, query: str, fresh: bool = False) -> list[dict]:
+    async def _engine(self, name: str, query: str, fresh: bool = False, budget: float | None = None) -> list[dict]:
         template, parse = ENGINES[name]
+        limit = min(self.timeout, budget) if budget else self.timeout
         try:
+            # The fetch gets the engine's time as its own deadline, so its ladder spreads that
+            # time over the lanes (each step leaves some for the next) instead of being cut off
+            # in its first step; the outer wait is a backstop.
             page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True,
-                                                             fresh=fresh), self.timeout)
+                                                             fresh=fresh, deadline=limit), limit + 1)
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             log.info("lane search %s failed: %s", name, type(exc).__name__)
             return []
@@ -150,11 +154,14 @@ class LaneSearch:
             log.info("lane search %s: a results page with no results (%d chars)", name, len(page.raw))
         return rows
 
-    async def search(self, query: str, kind: str = "web", fresh: bool = False) -> list[dict]:
-        """`fresh`: read the results pages again rather than from the page cache."""
+    async def search(self, query: str, kind: str = "web", fresh: bool = False,
+                     budget: float | None = None) -> list[dict]:
+        """`fresh`: read the results pages again rather than from the page cache. `budget`: the
+        seconds left of the search's deadline (the engines run in parallel)."""
         if kind != "web" or not self.engines:
             return []
-        return merge(list(await asyncio.gather(*(self._engine(name, query, fresh) for name in self.engines))))
+        return merge(list(await asyncio.gather(*(self._engine(name, query, fresh, budget)
+                                                 for name in self.engines))))
 
 
 class SearchDegraded(RuntimeError):

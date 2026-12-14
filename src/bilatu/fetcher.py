@@ -99,14 +99,15 @@ class Fetcher:
 
     # --- fetching ----------------------------------------------------------------------------
 
-    async def fetch(self, url: str, raw: bool = False, fresh: bool = False) -> Page:
+    async def fetch(self, url: str, raw: bool = False, fresh: bool = False, deadline: float | None = None) -> Page:
+        """`deadline`: seconds this fetch may take in all, when less than fetch_deadline."""
         better = sites.rewrite(url)
-        page = await self._fetch(better, raw, fresh)
+        page = await self._fetch(better, raw, fresh, deadline)
         if better != url and page.ok and not page.note:
             page.note = f"read from {better} (the address asked for asks for a login)"
         return page
 
-    async def _fetch(self, url: str, raw: bool, fresh: bool) -> Page:
+    async def _fetch(self, url: str, raw: bool, fresh: bool, budget: float | None = None) -> Page:
         url = await check_target(url, self.cfg.allow_private_targets)
         key = ("raw" if raw else "md", url)
         if not fresh and (hit := self.cache.get(key)) is not None:
@@ -127,7 +128,7 @@ class Fetcher:
         if not fresh:
             self._inflight[key] = future
         try:
-            page = await self._fetch_uncached(url, key, raw)
+            page = await self._fetch_uncached(url, key, raw, budget)
         except Exception as exc:
             future.set_exception(exc)
             future.exception()              # retrieved: no warning when nobody was waiting
@@ -142,12 +143,12 @@ class Fetcher:
             if self._inflight.get(key) is future:
                 del self._inflight[key]
 
-    async def _fetch_uncached(self, url: str, key: tuple, raw: bool) -> Page:
+    async def _fetch_uncached(self, url: str, key: tuple, raw: bool, budget: float | None = None) -> Page:
         site = site_of(url)
         tried: list[str] = []
         causes: list[str] = []      # why each failed step failed (step_cause)
         last: Page | None = None
-        limit = self.cfg.fetch_deadline
+        limit = min(budget, self.cfg.fetch_deadline) if budget else self.cfg.fetch_deadline
         deadline = time.monotonic() + limit
 
         def out_of_time(what: str) -> Page:
@@ -203,6 +204,10 @@ class Fetcher:
                     return out_of_time(f"{lane.name}/{tool}")
                 cap = {"crw": self.cfg.crw_timeout, "trawl": self.cfg.trawl_timeout,
                        "render": self.cfg.crw_timeout + self.cfg.render_wait_ms / 1000}[tool]
+                if i < len(steps):
+                    # Steps remain: leave them part of the time (half of what is left, up to
+                    # STEP_RESERVE s), so one slow lane can't use up a short deadline.
+                    cap = min(cap, max(left - min(left / 2, STEP_RESERVE), 1.0))
                 try:
                     page = await asyncio.wait_for(self._one(lane, tool, url, raw, site), min(left, cap))
                 except asyncio.TimeoutError:
@@ -640,6 +645,10 @@ class Fetcher:
 def html_to_text(html: str) -> str:
     """A plain-text fallback for trawl's HTML (crw already returns markdown)."""
     return html_text(html)
+
+
+# Seconds at most that a step leaves for the steps after it (see the ladder in _fetch).
+STEP_RESERVE = 15.0
 
 
 def step_cause(page: Page) -> str:

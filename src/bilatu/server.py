@@ -103,11 +103,21 @@ class State:
         if not backends:
             raise RuntimeError("search is not configured (degoog, searxng or lane_search)")
         outcomes: list[tuple[str, str]] = []
+        import asyncio
+        import time
+        deadline = time.monotonic() + self.cfg.search_deadline
         for i, (name, backend) in enumerate(backends):
+            left = deadline - time.monotonic()
+            # One deadline for the whole search: a backend with a fallback after it gets at most
+            # half of what is left, so a slow first backend never uses up the fallback's time.
+            budget = left if i == len(backends) - 1 else left / 2
             try:
-                rows = await (backend.search(query, kind, fresh=fresh) if name == "lanes"
-                              else backend.search(query, kind))
-            except (httpx.HTTPError, ValueError) as exc:
+                if budget <= 0.5:
+                    raise asyncio.TimeoutError
+                call = (backend.search(query, kind, fresh=fresh, budget=budget) if name == "lanes"
+                        else backend.search(query, kind))
+                rows = await asyncio.wait_for(call, budget)
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, asyncio.TimeoutError) as exc:
                 log.warning("%s search failed: %s", name, type(exc).__name__)
                 self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result="failed")
                 outcomes.append((name, f"failed ({type(exc).__name__})"))
