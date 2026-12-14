@@ -304,7 +304,8 @@ def test_camofox_key_sent_on_every_call(tmp_path):
             return httpx.Response(200, content=b"\x89PNG")
         return httpx.Response(200, json={"tabId": "t1"})
     routes = {("camofox", p): ok for p in ("/tabs", "/tabs/t1/wait", "/tabs/t1/snapshot", "/tabs/t1/click",
-                                            "/tabs/t1/screenshot", "/tabs/t1")}
+                                            "/tabs/t1/screenshot", "/tabs/t1", "/tabs/t1/stats",
+                                            "/tabs/t1/evaluate")}
     mcp, state = server.build(cfg(camofox_key_file=str(tmp_path / "key")))
     state.client = httpx.AsyncClient(transport=transport(routes, []))
     import asyncio
@@ -312,6 +313,7 @@ def test_camofox_key_sent_on_every_call(tmp_path):
                        ("browse_act", {"tab_id": "t1", "action": "click", "ref": "e1"}),
                        ("browse_screenshot", {"tab_id": "t1"}), ("browse_close", {"tab_id": "t1"})):
         asyncio.run(mcp.call_tool(name, args))
+    assert ("GET", "/tabs/t1/stats", "Bearer cfx-key") in seen and any(p.endswith("/evaluate") for _, p, _ in seen)
     assert {m for m, _, _ in seen} == {"GET", "POST", "DELETE"}
     assert all(auth == "Bearer cfx-key" for _, _, auth in seen), seen
 
