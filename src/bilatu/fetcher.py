@@ -139,7 +139,8 @@ class Fetcher:
                         page, lane = found
                         if lane is None:
                             page.tried = tried
-                            self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+                            if not page.interrupted:
+                                self.cache.put(key, page, self.cfg.fetch_cache_ttl)
                             return page
                         return self._success(page, lane, key, site, tried)
             steps: list[tuple[Lane, str]] = self.steps(site)
@@ -219,14 +220,16 @@ class Fetcher:
             self._remember(site, lane.name, tool)
         elif self.memory.get(site) != lane.name:
             self._remember_lane(site, lane.name)
-        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        if not page.interrupted:   # a read cut short is not kept: the next fetch tries again
+            self.cache.put(key, page, self.cfg.fetch_cache_ttl)
         return page
 
     def _browser_success(self, page: Page, key, site: str, tried: list[str]) -> Page:
         page.tried = tried
-        page.note = page.note or "rendered in the browser"
+        page.note = page.note or ("rendered in the browser" + (", but only part of it was read" if page.interrupted else ""))
         self._remember(site, None, "browser")
-        self.cache.put(key, page, self.cfg.fetch_cache_ttl)
+        if not page.interrupted:
+            self.cache.put(key, page, self.cfg.fetch_cache_ttl)
         return page
 
     async def _try_browser(self, url: str, tried: list[str], deadline: float, remembered: bool = False) -> Page:
@@ -259,18 +262,26 @@ class Fetcher:
             return None
         pages: list[str] = []
         via, count, posts = "", 0, 0
+        # A later page that did not answer (out of time, a timeout, a failed read) after a full
+        # one: the topic goes on past what was read.
+        interrupted = 0
         for n in range(1, sites.DISCOURSE_MAX_PAGES + 1):
             left = deadline - time.monotonic()
             if left <= 1:
+                interrupted = n if pages else 0
                 break
             try:
                 page = await asyncio.wait_for(self._one(lane, "crw", sites.discourse_raw(url, n), True, site),
                                               min(left, self.cfg.crw_timeout))
             except asyncio.TimeoutError:
+                interrupted = n if pages else 0
                 break
             await check_landing(page.landed, self.cfg.allow_private_targets)
             count = sites.discourse_posts(page.raw or page.markdown) if page.ok else 0
             if not count:
+                # An answered page with no posts is the end of the topic; a failed one is not.
+                if pages and not page.ok:
+                    interrupted = n
                 break
             pages.append(page.raw or page.markdown)
             via, posts = page.via, posts + count
@@ -279,9 +290,14 @@ class Fetcher:
         if not pages:
             return None
         more = len(pages) == sites.DISCOURSE_MAX_PAGES and count == sites.DISCOURSE_PAGE_SIZE
-        page = Page(url, status=200, markdown=sites.discourse_markdown(url, pages, more), via=via,
-                    title=sites.discourse_title(url),
-                    note=f"every post ({posts}{'+' if more else ''}), from Discourse's raw view", partial=more)
+        if interrupted:
+            note = (f"posts 1-{posts} only, from Discourse's raw view: page {interrupted} did not answer, "
+                    "so later posts were not read")
+        else:
+            note = f"every post ({posts}{'+' if more else ''}), from Discourse's raw view"
+        page = Page(url, status=200, markdown=sites.discourse_markdown(url, pages, more, interrupted), via=via,
+                    title=sites.discourse_title(url), note=note, partial=more or bool(interrupted),
+                    interrupted=bool(interrupted))
         return page, lane
 
     # --- site routes: a site's own structured view, before the page itself -------------------
@@ -418,7 +434,7 @@ class Fetcher:
         try:
             tab = await cam.open(thread, "reddit")
             try:
-                snap, landed = await cam.snapshot_all(tab, pages=8)
+                snap, landed, complete = await cam.snapshot_all(tab, pages=8)
                 if landed.startswith(("http://", "https://")):
                     await check_landing(landed, self.cfg.allow_private_targets)
                 for _ in range(reddit.MAX_EXPAND):
@@ -427,12 +443,12 @@ class Fetcher:
                         break
                     try:
                         await cam.act(tab, "click", ref=buttons[0][1])
-                        after, _ = await cam.snapshot_all(tab, pages=8)
+                        after, _, after_complete = await cam.snapshot_all(tab, pages=8)
                     except httpx.HTTPError:
                         break
                     if after == snap:
                         break
-                    snap = after
+                    snap, complete = after, after_complete
             finally:
                 await asyncio.shield(cam._close_quietly(tab))
         finally:
@@ -442,7 +458,8 @@ class Fetcher:
             return Page(url, error="the page did not render as a Reddit thread")
         served = f"served {t.count()}" + (f" of {t.total}" if t.total else "")
         return Page(url, status=200, markdown=reddit.markdown(t, thread), via="camofox/reddit", title=t.title,
-                    landed=landed, note=f"comment tree from the rendered thread ({served})", partial=t.partial())
+                    landed=landed, note=f"comment tree from the rendered thread ({served})",
+                    partial=t.partial() or not complete, interrupted=not complete)
 
     def camofox(self) -> Camofox:
         """A camofox-browser client with a browser context of its own: cookies a site sets during
@@ -455,7 +472,7 @@ class Fetcher:
         try:
             tab = await cam.open(url, "fetch")
             try:
-                snap, landed = await cam.snapshot_all(tab)
+                snap, landed, complete = await cam.snapshot_all(tab)
                 if landed.startswith(("http://", "https://")):
                     await check_landing(landed, self.cfg.allow_private_targets)
             finally:
@@ -465,7 +482,8 @@ class Fetcher:
         if not landed.startswith(("http://", "https://")):
             # Firefox's own error page (about:neterror) is not the site's.
             return Page(url, error=f"the browser could not load it ({landed.split('?')[0] or 'no URL'})")
-        page = Page(url, status=200, markdown=snapshot_markdown(snap), via="camofox/browser", landed=landed)
+        page = Page(url, status=200, markdown=snapshot_markdown(snap), via="camofox/browser", landed=landed,
+                    partial=not complete, interrupted=not complete)
         title = re.search(r'(?m)^\s*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
         page.title = title.group(1) if title else ""
         return self._judged(page, False)

@@ -379,8 +379,8 @@ async def test_snapshot_pages_are_joined():
              5: {"snapshot": "- paragraph: two", "url": OKTA, "hasMore": False}}
     handler = lambda req: httpx.Response(200, json=pages[int(req.url.params["offset"])])
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-        text, url = await Camofox("http://camofox", c).snapshot_all("t1")
-    assert "One" in text and "two" in text and url == OKTA
+        text, url, complete = await Camofox("http://camofox", c).snapshot_all("t1")
+    assert "One" in text and "two" in text and url == OKTA and complete
 
 
 async def test_firefox_error_page_is_not_cached_as_the_site():
@@ -450,3 +450,22 @@ async def test_a_pdf_length_that_is_not_a_number_is_refused(fake_ocr):
     async with httpx.AsyncClient(transport=transport(routes, [])) as c:
         page = await Fetcher(cfg(), c).fetch(DOJ)
     assert not page.ok and "impossible PDF size" in page.error
+
+
+async def test_snapshot_window_that_fails_marks_the_read_incomplete():
+    """A later snapshot window that fails, or the window cap, leaves the read incomplete: the page
+    is partial, so a phrase past it is unverified rather than absent."""
+    def handler(req):
+        if req.url.params["offset"] == "0":
+            return httpx.Response(200, json={"snapshot": "- heading \"One\" [level=1]", "url": OKTA,
+                                             "hasMore": True, "nextOffset": 5})
+        return httpx.Response(500, json={"error": "boom"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        text, url, complete = await Camofox("http://camofox", c).snapshot_all("t1")
+    assert "One" in text and url == OKTA and not complete
+
+    endless = lambda req: httpx.Response(200, json={"snapshot": "- paragraph: more", "url": OKTA, "hasMore": True,
+                                                    "nextOffset": int(req.url.params["offset"]) + 1})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(endless)) as c:
+        text, url, complete = await Camofox("http://camofox", c).snapshot_all("t1", pages=3)
+    assert text.count("more") == 3 and not complete

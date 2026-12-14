@@ -101,6 +101,9 @@ class Page:
     # Bilatu read part of the content only (comments it did not open, OCR pages it did not
     # reach): a phrase not found in it is unverified, not absent.
     partial: bool = False
+    # The read was cut short (a page or window that did not answer), not just capped: such a
+    # page is not cached, so the next fetch reads it again.
+    interrupted: bool = False
 
     @property
     def ok(self) -> bool:
@@ -476,21 +479,32 @@ class Camofox:
         except httpx.HTTPError:
             pass
 
-    async def snapshot_all(self, tab: str, pages: int = 4) -> tuple[str, str]:
-        """Up to `pages` windows of the tab's snapshot, joined, and the URL it is on."""
+    async def snapshot_all(self, tab: str, pages: int = 4) -> tuple[str, str, bool]:
+        """Up to `pages` windows of the tab's snapshot, joined, the URL it is on, and whether that
+        is the whole snapshot (False when the window cap was reached or a later window failed)."""
         parts, url, offset = [], "", 0
         for _ in range(pages):
-            r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
-                                      params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
-            r.raise_for_status()
-            d = r.json()
+            try:
+                r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
+                                          params={"userId": self.user, "offset": offset}, headers=self.headers,
+                                          timeout=60)
+                r.raise_for_status()
+                d = r.json()
+                if not isinstance(d, dict):
+                    raise ValueError("snapshot is not an object")
+            except (httpx.HTTPError, ValueError):
+                if not parts:
+                    raise
+                return "\n".join(parts), url, False
             parts.append(str(d.get("snapshot") or ""))
             url = url or str(d.get("url") or "")
             nxt = d.get("nextOffset")
-            if not d.get("hasMore") or not isinstance(nxt, int) or nxt <= offset:
-                break
+            if not d.get("hasMore"):
+                return "\n".join(parts), url, True
+            if not isinstance(nxt, int) or nxt <= offset:
+                return "\n".join(parts), url, False
             offset = nxt
-        return "\n".join(parts), url
+        return "\n".join(parts), url, False
 
     async def snapshot(self, tab: str, offset: int = 0) -> tuple[str, str]:
         """The tab's snapshot and the URL it is on."""

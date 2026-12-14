@@ -58,7 +58,7 @@ def discourse_title(url: str) -> str:
     return words[:1].upper() + words[1:] if words else ""
 
 
-def discourse_markdown(url: str, pages: list[str], more: bool) -> str:
+def discourse_markdown(url: str, pages: list[str], more: bool, interrupted: int = 0) -> str:
     """Raw-view pages as one markdown document: a heading per post, its author, time and number."""
     title = discourse_title(url)
     out = [f"# {title}", ""] if title else []
@@ -67,7 +67,10 @@ def discourse_markdown(url: str, pages: list[str], more: bool) -> str:
         text = DISCOURSE_POST.sub(lambda m: f"## #{m.group(3)} {m.group(1)} ({m.group(2)})", text)
         out.append(text.strip())
         out.append("")
-    if more:
+    if interrupted:
+        out.append(f"[Page {interrupted} of the topic did not answer: later posts were not read. "
+                   f"They start at {discourse_raw(url, interrupted)}]")
+    elif more:
         out.append(f"[Stopped after {DISCOURSE_MAX_PAGES * DISCOURSE_PAGE_SIZE} posts; "
                    f"the rest: {discourse_raw(url, DISCOURSE_MAX_PAGES + 1)}]")
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
