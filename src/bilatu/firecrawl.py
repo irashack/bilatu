@@ -26,7 +26,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import BACKEND_BUSY, TIMEOUT, Crw, html_title, judge
+from .backends import BACKEND_BUSY, GONE, TIMEOUT, Crw, html_title, judge
 from .excerpt import excerpt
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
@@ -238,9 +238,10 @@ class Firecrawl:
         return body
 
     async def document(self, url: str, formats: list[str], timeout: float, fresh: bool = False,
-                       excerpt_requested: bool = False) -> dict:
+                       excerpt_requested: bool = False, gone_ok: bool = False) -> dict:
         """One page as a Firecrawl document. Raises FirecrawlError or TargetRefused when no lane
-        returned it."""
+        returned it. `gone_ok`: a page the site answered 404 or 410 for is a document with its
+        statusCode and no content (change tracking reports it removed)."""
         want_raw = any(f in formats for f in ("html", "rawHtml"))
         want_md = "markdown" in formats or "links" in formats or not formats
         started = time.monotonic()
@@ -253,6 +254,10 @@ class Firecrawl:
                 page = await asyncio.wait_for(self.state.fetcher.fetch(url, raw=raw, fresh=fresh), left)
             except asyncio.TimeoutError:
                 raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
+            if not page.ok and page.reason == GONE:
+                if gone_ok:
+                    return page
+                raise FirecrawlError(502, f"the site answered {page.status}: the page is gone")
             if not page.ok:
                 # page.error can quote a backend: it goes to the log, not to the client.
                 log.info("firecrawl scrape of %s failed: %s", site_of(url), page.error)
@@ -285,9 +290,9 @@ class Firecrawl:
             doc["links"] = links_of(markdown, raw, landed)
         meta = {"title": (page.title if excerpt_requested else "") or title_of(markdown, raw), "sourceURL": url, "url": landed,
                 "statusCode": page.status or 200}
-        if desc := _meta(raw, "description", "og:description"):
+        if desc := _meta(raw, "description", "og:description") or page.description:
             meta["description"] = desc
-        if lang := (re.search(r"<html\b[^<>]*\slang=[\"']([^\"']+)", raw or "", re.I) or [None, ""])[1]:
+        if lang := (re.search(r"<html\b[^<>]*\slang=[\"']([^\"']+)", raw or "", re.I) or [None, ""])[1] or page.language:
             meta["language"] = lang
         if page.content_type:
             meta["contentType"] = page.content_type
@@ -320,7 +325,7 @@ class Firecrawl:
             formats.append("markdown")
         # A tracked scrape compares the page as it is now, never a cached copy.
         doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0 or tracking is not None,
-                                  excerpt_requested=requested)
+                                  excerpt_requested=requested, gone_ok=tracking is not None)
         if tracking is not None:
             doc["changeTracking"] = self.snapshots.track(
                 _owner(request), url, doc["markdown"], doc["metadata"]["statusCode"], tracking)

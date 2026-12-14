@@ -60,6 +60,8 @@ BACKEND_BUSY = "backend_busy"
 TIMEOUT = "timeout"
 BACKEND_UNAVAILABLE = "backend_unavailable"
 FAILED = "failed"             # a step failed and nothing says whose fault it was
+GONE = "gone"                 # the site answered 404 or 410 with no page worth reading
+GONE_STATUS = (404, 410)
 RETRYABLE = frozenset({BACKEND_BUSY, TIMEOUT, BACKEND_UNAVAILABLE})
 # A backend saying it has no browser or worker free (trawl: "Browser pool saturated, retry shortly").
 BUSY_WORDS = re.compile(r"saturat|pool (?:is )?(?:busy|full|exhausted)|retry shortly|too busy|"
@@ -104,6 +106,10 @@ class Page:
     # The read was cut short (a page or window that did not answer), not just capped: such a
     # page is not cached, so the next fetch reads it again.
     interrupted: bool = False
+    # The page's own description and language, when the backend read them from its <head> (crw's
+    # markdown answer carries no HTML to read them from).
+    description: str = ""
+    language: str = ""
 
     @property
     def ok(self) -> bool:
@@ -332,7 +338,9 @@ class Crw:
                     raw=data.get("rawHtml") or data.get("html") or "",
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
                     via=f"crw/{meta.get('renderedWith') or meta.get('renderer') or '?'}", error=error[:300],
-                    landed=str(meta.get("url") or meta.get("finalUrl") or ""))
+                    landed=str(meta.get("url") or meta.get("finalUrl") or ""),
+                    description=_text(meta.get("description") or meta.get("ogDescription")),
+                    language=_text(meta.get("language")))
         if re.match(r"\s*pdf_scanned\b", error):
             # The PDF downloaded, but it is page images with no text: not a refusal.
             page.reason = "pdf_scanned"
@@ -406,6 +414,11 @@ class Crw:
         d = r.json()
         links = d.get("links") or (d.get("data") or {}).get("links") or []
         return [x if isinstance(x, str) else x.get("url", "") for x in links][:limit]
+
+
+def _text(value) -> str:
+    """A metadata field as one short line ("" for a list, a number or nothing)."""
+    return " ".join(value.split())[:500] if isinstance(value, str) else ""
 
 
 def _int(value) -> int:

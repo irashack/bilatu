@@ -2,6 +2,7 @@
 import json
 
 import httpx
+import pytest
 from starlette.testclient import TestClient
 
 from bilatu.changes import Snapshots, git_diff, options_of
@@ -148,3 +149,26 @@ def test_snapshot_without_a_hash_still_compares(tmp_path):
     snaps.put(key, {"at": "2026-01-01T00:00:00.000+00:00", "markdown": "one"}, "t")
     assert snaps.track("t", "https://a.example/", "one", 200, opts)["changeStatus"] == "same"
     assert snaps.track("t", "https://a.example/", "two", 200, opts)["changeStatus"] == "changed"
+
+
+
+@pytest.mark.parametrize("gone_body", ["", "410 Gone", "# Not Found"])
+def test_a_tracked_page_that_now_answers_410_is_removed(tmp_path, monkeypatch, gone_body):
+    """A gone page usually has an empty or tiny body: that is the site's answer, not a refusal."""
+    route, seen = page_route([(200, PRICES), (410, gone_body)])
+    trawl_gone = lambda req: httpx.Response(200, json={"html": gone_body, "status": 410, "tier": 1})
+    routes = {("pia-crw", "/v1/scrape"): route, ("nord-crw", "/v1/scrape"): route,
+              ("pia-trawl", "/scrape"): trawl_gone, ("nord-trawl", "/scrape"): trawl_gone}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    body = {"url": "https://shop.example/old", "formats": ["markdown", {"type": "changeTracking"}]}
+    app = _app(tmp_path, monkeypatch, routes, state_file=str(tmp_path / "state.json"))
+    with TestClient(app) as c:
+        assert c.post("/v2/scrape", json=body, headers=auth).json()["data"]["changeTracking"]["changeStatus"] == "new"
+        r = c.post("/v2/scrape", json=body, headers=auth)
+        assert r.status_code == 200, r.text
+        data = r.json()["data"]
+        assert data["changeTracking"]["changeStatus"] == "removed" and data["metadata"]["statusCode"] == 410
+        assert c.post("/v2/scrape", json=body, headers=auth).json()["data"]["changeTracking"]["changeStatus"] == "same"
+        # Untracked, the same page is a failure that says the page is gone, not "blocked".
+        plain = c.post("/v2/scrape", json={"url": "https://shop.example/old", "maxAge": 0}, headers=auth)
+        assert plain.status_code == 502 and "gone" in plain.text
