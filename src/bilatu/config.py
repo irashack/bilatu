@@ -114,6 +114,10 @@ class Config:
     # "changes" directory beside state_file, or memory only without one).
     changes_dir: str | None = None
     cache_entries: int = 2000
+    # The page cache's budget: at most this many bytes of page text in all (HTML and markdown
+    # both count), and no page bigger than cache_max_page_bytes is kept.
+    cache_max_bytes: int = 128 * 1024 * 1024
+    cache_max_page_bytes: int = 4 * 1024 * 1024
     # Where the per-domain lane memory survives restarts (empty: memory only).
     state_file: str | None = None
     # name:token lines; unset means no authentication (a local, single-user run).
