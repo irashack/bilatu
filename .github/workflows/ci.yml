@@ -64,8 +64,8 @@ jobs:
             docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 \
             sh -ec 'cp -r /src /tmp/b && cd /tmp/b && pip -q install --no-cache-dir ".[test]" && python -m pytest -q -rA -s tests/test_lane_search.py -k live'
 
-  # The scanned-PDF download against the real camofox-browser (Camoufox) image Bilatu deploys,
-  # not a stand-in: Camoufox's isolated world and its Xrays are what broke OCR live (#5972).
+  # The scanned-PDF download against the real camofox-browser (Camoucat) image Bilatu deploys,
+  # not a stand-in: Camoucat's isolated world and its Xrays are what broke OCR live (#5972).
   camofox-live:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Scanned PDF and quiet logs through Camoufox
+      - name: Scanned PDF and quiet logs through Camoucat
         run: |
           set -eu
           work=$(mktemp -d)

@@ -513,7 +513,7 @@ def test_rest_fetch_excerpt(tmp_path, monkeypatch):
 
 
 def test_altcha_captcha_is_a_refusal():
-    """A search engine's ALTCHA wall, as crw's Camoufox read it through a VPN exit."""
+    """A search engine's ALTCHA wall, as crw's Camoucat read it through a VPN exit."""
     md = ("# Captcha\n\n[![Mojeek](/logos/logo_cc.svg)](https://www.mojeek.com/)\n\n# Verification required\n\n"
           "Please complete the challenge to continue.\n\nI'm not a robot\n\n[](https://altcha.org)\n\n"
           "Protected by [ALTCHA](https://altcha.org/)\n\nWaiting for verification.")

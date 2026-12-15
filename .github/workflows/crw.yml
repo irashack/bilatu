@@ -1,4 +1,4 @@
-# crw for Bilatu's lanes: upstream fastcrw/crw at a release tag, built with the opt-in Camoufox
+# crw for Bilatu's lanes: upstream fastcrw/crw at a release tag, built with the opt-in Camoucat
 # tier (cargo feature `camoufox`), which no official crw artifact includes. Upstream's own
 # Dockerfile cross-compiles both platforms natively; only CARGO_PKGS differs. A tag
 # `crw-v<version>` builds and pushes ghcr.io/irashack/bilatu-crw:<version>.

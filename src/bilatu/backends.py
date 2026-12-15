@@ -656,7 +656,7 @@ class Camofox:
 # Base64 characters per evaluate call: well under camofox-browser's 1 MiB result cap.
 PDF_CHUNK = 700_000
 # Puts the tab's PDF in window.__bilatuPdf as base64 and returns its length, where it came from and
-# the URL, or {error}. Camoufox runs this in an isolated world that sees the page through Xrays,
+# the URL, or {error}. Camoucat runs this in an isolated world that sees the page through Xrays,
 # and reading a page-made typed array's elements over an Xray throws ("Accessing TypedArray data
 # over Xrays is slow, and forbidden", homelab-ops #5972). So no element of a Uint8Array is read
 # here: the bytes go into this world's Blob (its constructor copies them natively), FileReader

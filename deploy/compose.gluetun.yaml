@@ -28,7 +28,7 @@ x-in-gluetun: &in-gluetun
       condition: service_healthy
       restart: true
 
-# crw with its opt-in Camoufox tier, which no official crw image includes: built
+# crw with its opt-in Camoucat tier, which no official crw image includes: built
 # from upstream's release tag with upstream's Dockerfile (a long Rust build, once),
 # or set CRW_IMAGE to one you built (README "Configuration").
 x-crw-build: &crw-build
