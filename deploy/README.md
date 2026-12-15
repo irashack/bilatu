@@ -26,7 +26,7 @@ Two forms, equal in what Bilatu gets from them:
 
 Bilatu's lanes ([`bilatu.toml`](bilatu.toml)):
 
-- **`a`**: `exit-a` with the whole ladder (crw's HTTP, impersonated, LightPanda and Camoufox tiers,
+- **`a`**: `exit-a` with the whole ladder (crw's HTTP, impersonated, LightPanda and Camoucat tiers,
   then trawl).
 - **`b`**: `proxy-b`. Its crw is `crw-b`, and its trawl, `trawl-b`, is handed the proxy per
   request with the username `<location>.s_<hash of the site>`, so each site keeps one server
@@ -93,7 +93,7 @@ Needs Docker Compose 2.24.4 or later (for `!override` and `!reset`). podman-comp
    ```
 
 7. `docker compose up -d`. Bilatu builds from this checkout, camofox-browser from upstream's image
-   plus [`camofox/`](camofox), and crw from its upstream release tag with the Camoufox tier
+   plus [`camofox/`](camofox), and crw from its upstream release tag with the Camoucat tier
    (a long Rust build, once; or set `BILATU_IMAGE`, `CAMOFOX_IMAGE`, `CRW_IMAGE`). The proxy
    starts once its exit is healthy, and the tools once `exit-a` is. If an exit takes longer to
    verify than its health check allows, `up` gives up with "dependency failed to start: exit-b is
@@ -212,5 +212,5 @@ lane without trawl.
 | Molebridge's proxy on NordVPN, and drilled on PIA beyond the run above | irashack/molebridge#189 | **Not drilled** |
 | `compose.gluetun.yaml` with real gluetun exits | | **Not run** |
 | podman-compose | | **Not run** |
-| **Docker Engine:** the README's steps as written, from a fresh checkout to the first search; `compose.yaml` with exit-a PIA Chicago and exit-b PIA Berlin at Molebridge v0.14.5, every image built from source (bilatu, crw with Camoufox, camofox), `PANEL_USER` the host user's uid (not 1000), `*_SIDECAR_HOST_RESOLVERS=1.1.1.1` | Docker Engine 29.10.1 and Compose 5.8.1 from Docker's Fedora repository, rootful, on Fedora 45 in a Kata VM (kernel 6.18) whose path MTU is 1230, 2026-12-04 | **Works.** The first `docker compose up -d` succeeded (12.4 min, nearly all crw's Rust build; 26 s with images cached), all eleven services up and `degoog-setup` exit 0 with its four engines; first search 8 results; fetches through `a` (Chicago) and, with `a`'s crw and trawl stopped, `b`'s crw and then `b`'s trawl at tier 4 (Berlin); no lane left gave a clean error; the proxy from `exit-a`'s namespace over HTTP CONNECT and SOCKS5h came out in Berlin, a wrong password refused; fail-closed as above (port gone, no route, no DNS) and the recovery recipe in [Running it](#running-it) restored it. Idle memory: trawl 503 MB, trawl-b 362 MB, Bilatu 131 MB, camofox 102 MB, the rest under 41 MB; 1.7 GiB for the guest |
+| **Docker Engine:** the README's steps as written, from a fresh checkout to the first search; `compose.yaml` with exit-a PIA Chicago and exit-b PIA Berlin at Molebridge v0.14.5, every image built from source (bilatu, crw with Camoucat, camofox), `PANEL_USER` the host user's uid (not 1000), `*_SIDECAR_HOST_RESOLVERS=1.1.1.1` | Docker Engine 29.10.1 and Compose 5.8.1 from Docker's Fedora repository, rootful, on Fedora 45 in a Kata VM (kernel 6.18) whose path MTU is 1230, 2026-12-04 | **Works.** The first `docker compose up -d` succeeded (12.4 min, nearly all crw's Rust build; 26 s with images cached), all eleven services up and `degoog-setup` exit 0 with its four engines; first search 8 results; fetches through `a` (Chicago) and, with `a`'s crw and trawl stopped, `b`'s crw and then `b`'s trawl at tier 4 (Berlin); no lane left gave a clean error; the proxy from `exit-a`'s namespace over HTTP CONNECT and SOCKS5h came out in Berlin, a wrong password refused; fail-closed as above (port gone, no route, no DNS) and the recovery recipe in [Running it](#running-it) restored it. Idle memory: trawl 503 MB, trawl-b 362 MB, Bilatu 131 MB, camofox 102 MB, the rest under 41 MB; 1.7 GiB for the guest |
 | A challenge or empty page served with HTTP 200, seen live | Unit tests simulate these responses | **Not run** |

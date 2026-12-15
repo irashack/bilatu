@@ -23,7 +23,7 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 | Job | Backend |
 |---|---|
 | Search | [Degoog](https://github.com/degoog-org/degoog) metasearch (several engines, merged), or any [SearXNG](https://github.com/searxng/searxng) instance, or both (SearXNG as the fallback); then DuckDuckGo's and Yahoo's own results pages, read through the lanes |
-| Read a page | [crw](https://github.com/fastcrw/crw): plain HTTP, a Chrome-fingerprint HTTP tier, [LightPanda](https://github.com/lightpanda-io/browser), then [Camoufox](https://github.com/daijro/camoufox) |
+| Read a page | [crw](https://github.com/fastcrw/crw): plain HTTP, a Chrome-fingerprint HTTP tier, [LightPanda](https://github.com/lightpanda-io/browser), then [Camoucat](https://github.com/daijro/camoucat) |
 | Pages that resist | [trawl](https://github.com/germondai/trawl), as a fallback |
 | Clicks and typing | [camofox-browser](https://github.com/redf0x1/camofox-browser): tabs, accessibility snapshots with element refs |
 
@@ -72,7 +72,7 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   (OneTrust, Cookiebot, Didomi and the like) and its CSS are cut from what a fetch returns. When
   they, or a stylesheet, or a client-side app's shell that never rendered (Salesforce Lightning's
   "Loading" frame) are all a tool got back, that counts as a failure too. The lane's crw is asked
-  again pinned to a full browser (`render_renderer`, Camoufox), waiting `render_wait_ms` (5000)
+  again pinned to a full browser (`render_renderer`, Camoucat), waiting `render_wait_ms` (5000)
   after load; a lane whose crw has no browser sets `render = false`. When every step still gets
   only the shell, Bilatu opens the page in camofox-browser itself and reads its accessibility
   tree, and says so in the result's `note`.
@@ -429,7 +429,7 @@ redirect, or a name rebound to 127.0.0.1). The `camofox` workflow
 and one that keeps query strings and fragments out of its log (camofox-browser logs each new
 tab's full URL, so a search page's query would land in your logs).
 Run it with `CAMOFOX_AUTH_MODE=required` and `CAMOFOX_API_KEY`, and give the same key to
-Bilatu (`camofox_key_file`) and to crw's Camoufox tier (`api_key` under
+Bilatu (`camofox_key_file`) and to crw's Camoucat tier (`api_key` under
 `[renderer.camoufox]`, or `CRW_RENDERER__CAMOUFOX__API_KEY`, crw 0.52 or later).
 
 Run `bilatu serve --host 0.0.0.0 --port 8080`, or `bilatu stdio` for a local MCP client.
@@ -437,10 +437,15 @@ Run `bilatu serve --host 0.0.0.0 --port 8080`, or `bilatu stdio` for a local MCP
 To bring up Bilatu with everything it sits on behind your own VPN exits, use
 [the stack](deploy/README.md): one `docker compose up`, on Molebridge or on gluetun.
 
-crw's Camoufox tier is an opt-in cargo feature that official crw images leave out. The stack
+crw's Camoucat tier is an opt-in cargo feature that official crw images leave out. The stack
 builds it from upstream's release tag with upstream's own Dockerfile and `--features
 cdp,impersonated,camoufox` (a long Rust build, once), as the `crw` workflow
 (`.github/workflows/crw.yml`) does; any build of crw with that feature works (`CRW_IMAGE`).
+
+Camoucat was called Camoufox until December 2026. crw and camofox-browser kept their names for
+it, so the identifiers above are theirs and stay as they are: crw's `camoufox` feature, renderer
+and `[renderer.camoufox]` table, camofox-browser's `CAMOFOX_*` variables, and Bilatu's own
+`camofox_key_file`, `render_renderer = "camoufox"` and `bilatu-camofox` image, which name them.
 
 ## Responsible use
 
@@ -466,5 +471,5 @@ brief and photos of the breed, then traced to SVG. Bug reports and pull requests
 ## License
 
 MIT. The backends keep their own licenses (Degoog, crw, LightPanda and trawl are AGPL-3.0,
-Camoufox MPL-2.0, camofox-browser MIT). Bilatu talks to them over HTTP and includes none of
+Camoucat MPL-2.0, camofox-browser MIT). Bilatu talks to them over HTTP and includes none of
 their code.

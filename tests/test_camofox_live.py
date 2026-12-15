@@ -1,6 +1,6 @@
-"""Scanned-PDF download through a real camofox-browser (Camoufox), not a stand-in (homelab-ops #5972).
+"""Scanned-PDF download through a real camofox-browser (Camoucat), not a stand-in (homelab-ops #5972).
 
-Camoufox evaluates Bilatu's expressions in an isolated world that sees the page through Xrays, so a
+Camoucat evaluates Bilatu's expressions in an isolated world that sees the page through Xrays, so a
 page-made Uint8Array (pdf.js's getData(), a fetch stream's chunks) cannot be read element by element
 there. The stand-in tests in test_ocr_boilerplate.py cannot catch that; these run only where CI's
 camofox-live job starts the bilatu-camofox image and serves tests/fixtures/live:

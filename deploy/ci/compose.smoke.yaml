@@ -34,8 +34,8 @@ services:
       HOME: /tmp/home
       METRICS_DB_PATH: /tmp/trawl.sqlite
       BROWSER_POOL_SIZE: "1"
-      # Camoufox's GeoIP would look up the public address directly at start, which
-      # this network refuses; a public address stands in (it must be in Camoufox's
+      # Camoucat's GeoIP would look up the public address directly at start, which
+      # this network refuses; a public address stands in (it must be in Camoucat's
       # GeoIP database, which documentation ranges aren't).
       BROWSER_GEOIP_IP: 9.9.9.9
       # Firefox's own update checks and media-plugin downloads (aus5.mozilla.org,
