@@ -94,6 +94,20 @@ def _raw(node):
     return "".join(_raw(c) for c in node.children)
 
 
+def _code_text(node):
+    if isinstance(node, str):
+        return node
+    classes = (node.attrs.get("class") or "").split()
+    if {"code-caption", "code-title"}.intersection(classes):
+        return ""
+    if {"lineno", "line-number", "line-numbers-rows"}.intersection(classes):
+        if re.fullmatch(r"[\d\s]*", _raw(node)):
+            return ""
+    if node.tag == "br":
+        return "\n"
+    return "".join(_code_text(child) for child in node.children)
+
+
 def html_markdown(html: str) -> str:
     tree = Tree()
     tree.feed(html.replace("\0", ""))
@@ -121,7 +135,7 @@ def html_markdown(html: str) -> str:
                 if match:
                     lang = match[1]
                     break
-            code = _raw(node)
+            code = _code_text(node)
             verbatim.append("```" + lang + "\n" + code + ("" if code.endswith("\n") else "\n") + "```")
             return f"\n\n\0{len(verbatim)-1}\0\n\n"
         if tag == "table":

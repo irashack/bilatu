@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import httpx
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
+from .search import combine_results
+
 if TYPE_CHECKING:
     from .fetcher import Fetcher
 
@@ -35,7 +37,10 @@ def _text(fragment: str) -> str:
 
 
 def _public(url: str, own: tuple[str, ...]) -> bool:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
     host = (parts.hostname or "").lower()
     return parts.scheme in ("http", "https") and bool(host) and not any(
         host == d or host.endswith("." + d) for d in own)
@@ -45,7 +50,10 @@ def _ddg_target(href: str) -> str:
     """DuckDuckGo wraps each result as //duckduckgo.com/l/?uddg=<the address>."""
     if href.startswith("//"):
         href = "https:" + href
-    parts = urlsplit(href)
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return ""
     if (parts.hostname or "").endswith("duckduckgo.com") and parts.path == "/l/":
         return (parse_qs(parts.query).get("uddg") or [""])[0]
     return href
@@ -68,7 +76,14 @@ def parse_duckduckgo(page: str) -> list[dict]:
 def _yahoo_target(href: str) -> str:
     """Yahoo may wrap a result as r.search.yahoo.com/.../RU=<the address, escaped>/RK=..."""
     m = re.search(r"/RU=([^/]+)/R[KS]=", href)
-    return unquote(m.group(1)) if m and "yahoo.com" in (urlsplit(href).hostname or "") else href
+    if m:
+        try:
+            host = urlsplit(href).hostname or ""
+        except ValueError:
+            return ""
+        if host == "yahoo.com" or host.endswith(".yahoo.com"):
+            return unquote(m.group(1))
+    return href
 
 
 # "algo" as a whole class name: inside a result, newer markup has a favicon div with class
@@ -104,27 +119,9 @@ ENGINES = {
 }
 
 
-def _key(url: str) -> str:
-    return url.rstrip("/").removeprefix("https://").removeprefix("http://").removeprefix("www.")
-
-
 def merge(lists: list[list[dict]]) -> list[dict]:
-    """Interleave the engines' results, best first; a page two engines found is one result
-    naming both."""
-    out: list[dict] = []
-    seen: dict[str, dict] = {}
-    for i in range(max((len(rows) for rows in lists), default=0)):
-        for rows in lists:
-            if i >= len(rows):
-                continue
-            row, key = rows[i], _key(rows[i]["url"])
-            if key in seen:
-                seen[key]["engines"] += [e for e in row["engines"] if e not in seen[key]["engines"]]
-                seen[key]["snippet"] = seen[key]["snippet"] or row["snippet"]
-                continue
-            seen[key] = dict(row, engines=list(row["engines"]))
-            out.append(seen[key])
-    return out
+    """Interleave the engines' results and combine their attribution."""
+    return combine_results(lists)
 
 
 class LaneSearch:
@@ -160,8 +157,23 @@ class LaneSearch:
         seconds left of the search's deadline (the engines run in parallel)."""
         if kind != "web" or not self.engines:
             return []
-        return merge(list(await asyncio.gather(*(self._engine(name, query, fresh, budget)
-                                                 for name in self.engines))))
+        timeout = self.timeout if budget is None else min(self.timeout, budget)
+        tasks = [asyncio.create_task(self._engine(name, query, fresh, timeout)) for name in self.engines]
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=timeout)
+            return merge([task.result() for task in tasks if task in done])
+        finally:
+            # A fetch may still be closing a tab when cancelled. Its cleanup should not hold
+            # up results already found by another engine.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                task.add_done_callback(_observe_engine_task)
+
+
+def _observe_engine_task(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 class SearchDegraded(RuntimeError):

@@ -3,12 +3,13 @@ import asyncio
 import time
 
 import httpx
+import pytest
 
 from bilatu.backends import Page
 from bilatu.fetcher import Fetcher, page_bytes
 from bilatu.guard import TTLCache
 
-from test_bilatu import cfg, transport
+from test_bilatu import cfg, crw_ok, transport
 
 
 async def test_concurrent_fetches_of_one_page_share_one_backend_call():
@@ -105,3 +106,73 @@ async def test_large_pages_are_not_cached():
 
 def test_page_bytes():
     assert page_bytes(Page("u", markdown="abc", raw="de")) == 5
+
+
+async def test_shared_fetch_honors_each_callers_deadline_and_cancellation():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def scrape(request):
+        calls.append(request.url.path)
+        started.set()
+        await release.wait()
+        return crw_ok()(request)
+
+    url = "https://example.org/shared"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as client:
+        fetcher = Fetcher(cfg(), client)
+        leader = asyncio.create_task(fetcher.fetch(url))
+        await started.wait()
+        cancelled = asyncio.create_task(fetcher.fetch(url))
+        timeout = asyncio.create_task(fetcher.fetch(url, deadline=0.05))
+        try:
+            while fetcher.metrics.get("bilatu_fetch_shared_total") < 2:
+                await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            page = await asyncio.wait_for(timeout, 0.2)
+            assert page.reason == "timeout"
+            assert page.tried == ["waiting for the shared fetch: out of time"]
+            assert not leader.done()
+        finally:
+            release.set()
+            assert (await leader).ok
+        assert (await fetcher.fetch(url)).ok
+        assert fetcher.metrics.get("bilatu_fetch_cache_total", result="hit") == 1
+        assert fetcher.metrics.get("bilatu_fetch_requests_total", outcome="failed", reason="timeout") == 1
+    assert calls == ["/v1/scrape"]
+
+
+async def test_site_map_shares_the_page_fetch_only_within_its_remaining_budget():
+    from bilatu.server import State
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == "/v1/map":
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, json={"success": True, "links": []})
+        started.set()
+        await release.wait()
+        return crw_ok(md="# Page\n[other](/other)\n" + "text " * 100)(request)
+
+    url = "https://example.org/map-root"
+    state = State(cfg())
+    await state.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        state.client = state.fetcher.client = client
+        leader = asyncio.create_task(state.fetcher.fetch(url))
+        await started.wait()
+        try:
+            with pytest.raises(RuntimeError, match="map failed: ran out of time"):
+                await asyncio.wait_for(state.site_map(url, 10, timeout=0.075), 0.25)
+            assert not leader.done()
+        finally:
+            release.set()
+            await leader
+    assert calls == ["/v1/scrape", "/v1/map"]

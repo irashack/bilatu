@@ -30,3 +30,18 @@ def test_largest_article_wins_over_related_card():
     body = "<article><h1>Cookies</h1>" + "<p>Cream the butter and sugar until fluffy. </p>" * 30 + "</article>"
     md = html_markdown(f"<html><body>{card}<main>{body}</main></body></html>")
     assert "Cream the butter" in md and "Other recipe" not in md
+
+
+def test_code_caption_and_numbered_lines():
+    html = ('<pre><span class="code-caption">Language: Python Filename: example.py</span>'
+            '<code class="language-python"><span class="lineno">1</span>x = 2<br>'
+            '<span class="line-number">2</span>print(x)</code></pre>')
+    assert html_markdown(html) == "```python\nx = 2\nprint(x)\n```"
+    assert html_markdown("<pre><code>1 23 42</code></pre>") == "```\n1 23 42\n```"
+
+
+def test_table_keeps_header_and_first_column():
+    html = ('<table><thead><tr><th>Phone<th>Storage</thead>'
+            '<tbody><tr><th>Example 1<td>128 GB<tr><th>Example 2<td>256 GB</tbody></table>')
+    assert html_markdown(html) == (
+        "| Phone | Storage |\n| --- | --- |\n| Example 1 | 128 GB |\n| Example 2 | 256 GB |")

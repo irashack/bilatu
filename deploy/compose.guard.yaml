@@ -1,0 +1,56 @@
+# Opt-in, rootful Linux Docker with Molebridge. Read guard/README.md first.
+x-guard: &guard
+  build: {context: ./guard, dockerfile: Containerfile}
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [NET_ADMIN]
+  security_opt: ["no-new-privileges:true"]
+x-env: &env
+  PROXY_ADDRESS: "${B_ADDRESS:?set B_ADDRESS}"
+  PROXY_USER: "${PANEL_USER:-1000:1000}"
+x-direct: &direct
+  user: "31001:31001"
+  restart: "no"
+  depends_on:
+    guard-a:
+      condition: service_completed_successfully
+x-proxy: &proxy
+  <<: *direct
+  user: "31002:31002"
+services:
+  guard-a:
+    <<: *guard
+    network_mode: service:exit-a
+    depends_on:
+      exit-a: {condition: service_healthy}
+    environment:
+      <<: *env
+      EXIT_NAME: a
+    volumes: ["./exit-a/resolv.conf:/etc/resolv.conf:ro"]
+  guard-b:
+    <<: *guard
+    network_mode: service:exit-b
+    depends_on:
+      exit-b: {condition: service_healthy}
+    environment:
+      <<: *env
+      EXIT_NAME: b
+    volumes: ["./exit-b/resolv.conf:/etc/resolv.conf:ro"]
+  proxy-b:
+    restart: "no"
+    depends_on:
+      guard-b: {condition: service_completed_successfully}
+  crw:
+    <<: *direct
+    # No renderer control ports accessible to page requests. Bilatu can still
+    # use its separate authenticated browser fallback.
+    environment:
+      CRW_RENDERER__MODE: none
+  trawl: *direct
+  lightpanda: *direct
+  camofox:
+    <<: *direct
+    user: "31003:31003"
+  crw-b: *proxy
+  trawl-b: *proxy

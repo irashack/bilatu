@@ -49,7 +49,8 @@ def test_no_match_determinism_and_budgets():
 def test_single_oversize_paragraph_and_hidden_link_targets():
     page = "Quartz crystals grow slowly. " * 90
     text, info = excerpt(page, "crystal", 215)
-    assert page.startswith(text) and 190 < len(text) <= 215 and info["sections_kept"] == 1
+    assert text.endswith(" […]") and page.startswith(text.removesuffix(" […]"))
+    assert 190 < len(text) <= 215 and info["sections_kept"] == 1
     page = "Intro\n\n## One\n[Guide](/quartz)\n\n## Two\nhttps://example.org/quartz\n\n## End\n" + "text " * 80
     assert excerpt(page, "quartz", 100)[1]["no_match"]
 
@@ -102,3 +103,26 @@ def test_title_containing_h1_is_not_repeated():
     page = "# `json` — JSON encoder\n\nLead.\n\n" + "\n\n".join(f"## S{i}\n\n" + "word " * 300 for i in range(6))
     text, _ = excerpt(page, "word", 2000, title="json — JSON encoder — Python 3.15 documentation")
     assert text.startswith("# `json` — JSON encoder")
+
+
+def test_long_paragraph_keeps_answer_at_start_middle_and_end():
+    filler = "General information. "
+    answer = "The retry limit is 12."
+    for before in (0, 75, 150):
+        paragraph = f"{filler * before}{answer} {filler * (150 - before)}"
+        page = f"# Manual\n\nOperations overview.\n\n## Settings\n\n{paragraph}\n\n## Appendix\n\nHistory."
+        for budget in (500, 1000, 2000):
+            text, info = excerpt(page, "retry limit", budget)
+            assert len(text) <= budget
+            assert text.index("Operations overview.") < text.index("## Settings") < text.index(answer)
+            assert "omitted" in text and info["mode"] == "query"
+            if before and len(filler) * before >= budget:
+                assert "[…]" in text
+
+
+def test_long_sentence_with_distant_matches_keeps_exact_phrase():
+    page = ("## Settings\n\nRetry after failure " + "supplementary information " * 160
+            + "retry limit is 12 with carryover " + "more detail " * 30 + ".")
+    text, info = excerpt(page, "retry limit", 500)
+    assert "retry limit is 12 with carryover" in text
+    assert len(text) <= 500 and "## Settings" in text and info["sections_kept"] == 1

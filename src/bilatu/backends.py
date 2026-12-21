@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from .search import publication_fields
+
 # Words a wall puts near the top of the page it serves instead of the content.
 BLOCK_WORDS = re.compile(
     r"just a moment|attention required|verify you are (a )?human|are you a robot|robot or human|"
@@ -275,7 +277,7 @@ def search_rows(payload, engines: str) -> list[dict]:
             names = [x["engine"]] if isinstance(x.get("engine"), str) else []
         out.append({"title": _text(x.get("title")), "url": url,
                     "snippet": _text(x.get("snippet")) or _text(x.get("content")),
-                    "engines": [n for n in names if isinstance(n, str)]})
+                    "engines": [n for n in names if isinstance(n, str)], **publication_fields(x)})
     return out
 
 

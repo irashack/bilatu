@@ -97,6 +97,8 @@ class Config:
     # Seconds one search may take in all, across Degoog, SearXNG and the lane search. A backend
     # with another after it gets at most half of what is left, so the fallback always gets a turn.
     search_deadline: float = 60.0
+    search_strategy: str = "fallback"
+    adaptive_lanes: bool = True
     camofox: str | None = None
     # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
     camofox_key_file: str | None = None
@@ -183,6 +185,10 @@ def load(path: str | os.PathLike | None = None) -> Config:
     names = [lane.name for lane in lanes]
     if len(set(names)) != len(names):
         raise ValueError("bilatu: lane names must be unique")
+    if data.get("search_strategy", "fallback") not in ("fallback", "merge"):
+        raise ValueError('bilatu: search_strategy is "fallback" or "merge"')
+    if not isinstance(data.get("adaptive_lanes", True), bool):
+        raise ValueError("bilatu: adaptive_lanes must be a boolean")
     if data.get("ladder", "crw-first") not in ("crw-first", "lane-first"):
         raise ValueError('bilatu: ladder is "crw-first" or "lane-first"')
     # A trawl handed a proxy per request still opens pages without it in its cheaper tiers (its

@@ -412,5 +412,7 @@ async def test_mcp_section_with_query(monkeypatch):
     monkeypatch.setattr(state.fetcher, "fetch", read)
     out = json.loads((await mcp.call_tool("fetch", {"url": page.url, "section": "Big", "query": "quartz",
                                                     "max_chars": 800})).content[0].text)
-    assert out["excerpt"]["mode"] == "query" and "Para 25" in out["markdown"] and "Para 3 " not in out["markdown"]
+    assert out["excerpt"]["mode"] == "query"
+    assert "The quartz answer." in out["markdown"] and "Para 29" in out["markdown"]
+    assert "Para 3 " not in out["markdown"]
     assert out["section"]["heading"] == "Big"

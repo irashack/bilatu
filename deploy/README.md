@@ -1,5 +1,7 @@
 # Bilatu's stack
 
+An experimental [guard overlay](guard/README.md) adds destination filtering for both Molebridge exits on Linux Docker.
+
 One `docker compose up` that brings up Bilatu with everything it sits on (Degoog, crw,
 LightPanda, camofox-browser and trawl) behind your own VPN exits.
 
