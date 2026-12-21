@@ -5,13 +5,14 @@ description: Search the web, read pages and use a real browser through the Bilat
 
 # Web research with Bilatu
 
-Bilatu's tools come from its MCP server: `search`, `fetch`, `crawl`, `map_site` and the
+Bilatu's tools come from its MCP server: `search`, `research`, `fetch`, `crawl`, `map_site` and the
 `browse_*` tools. Pick the lightest one that answers the question.
 
 ## Which tool
 
 | Need | Tool |
 |---|---|
+| Compare several sources | `research(query, sources=3, max_chars=12000)` returns page excerpts. Cite the URLs supporting each claim and check partial reads. |
 | Find pages on a topic | `search` (8 results is usually enough; a second, rephrased query beats a longer list; `fresh: true` skips the cache when results look stale) |
 | Read a page you have the URL of | `fetch` |
 | Several pages of one site (docs, a changelog) | `map_site` to see what exists, then `fetch` the few you need; `crawl` only for a handful of pages in one go |

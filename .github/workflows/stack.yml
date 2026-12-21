@@ -51,6 +51,7 @@ jobs:
           cp resolv.conf.mullvad exit-b/resolv.conf
           docker compose -f compose.yaml config -q
           docker compose -f compose.gluetun.yaml config -q
+          docker compose -f compose.yaml -f compose.guard.yaml config -q
           # Every Molebridge service keeps the shipped image; Bilatu's tools all
           # sit in exit-a's namespace with no capabilities.
           docker compose -f compose.yaml config --format json > model.json
@@ -94,5 +95,10 @@ jobs:
           for f in compose.yaml compose.gluetun.yaml; do
             ! grep -n '@CAMOFOX_IMAGE@\|bilatu-crw:0.49' "$f" || { echo "$f: an image is not pinned" >&2; exit 1; }
           done
+      - name: Check exit policies in a disposable network namespace
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables
+          sudo unshare --net python3 deploy/guard/check.py
       - name: Smoke run through a plain proxy lane
         run: sh deploy/ci/smoke.sh

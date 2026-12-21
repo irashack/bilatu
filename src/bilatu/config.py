@@ -38,6 +38,8 @@ class Lane:
     # Whether this lane's crw has a full browser (Config.render_renderer) to retry a page that came
     # back as an unrendered app shell, a cookie banner or CSS. Off for a crw with HTTP tiers only.
     render: bool = True
+    crw_key_file: str | None = None
+    trawl_key_file: str | None = None
 
     def __post_init__(self):
         if not self.crw and not self.trawl:
@@ -52,6 +54,15 @@ class Lane:
                 raise ValueError(f"bilatu: lane {self.name!r}: put the proxy's password in proxy_password_file, not the URL")
         if self.location and not re.fullmatch(r"[a-z0-9_-]{1,63}", self.location):
             raise ValueError(f"bilatu: lane {self.name!r}: location is 1-63 of a-z, 0-9, _ and -")
+
+    def backend_key(self, tool: str) -> str | None:
+        path = self.crw_key_file if tool == "crw" else self.trawl_key_file
+        if path is None:
+            return None
+        value = read_secret(path, f"{tool}_key_file")
+        if not value.isascii() or not value.isprintable() or " " in value:
+            raise ValueError(f"bilatu: invalid {tool} bearer key")
+        return value
 
     def trawl_proxy(self, site: str = "") -> str | None:
         """The proxy URL trawl is handed for one request to `site`, credentials included.
@@ -97,6 +108,11 @@ class Config:
     # Seconds one search may take in all, across Degoog, SearXNG and the lane search. A backend
     # with another after it gets at most half of what is left, so the fallback always gets a turn.
     search_deadline: float = 60.0
+    search_strategy: str = "fallback"
+    adaptive_lanes: bool = True
+    research_deadline: float = 55.0
+    # Exact hostnames where crw's Markdown omits original table cells or code markup.
+    source_html_hosts: tuple[str, ...] = ()
     camofox: str | None = None
     # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
     camofox_key_file: str | None = None
@@ -183,6 +199,18 @@ def load(path: str | os.PathLike | None = None) -> Config:
     names = [lane.name for lane in lanes]
     if len(set(names)) != len(names):
         raise ValueError("bilatu: lane names must be unique")
+    hosts = data.get("source_html_hosts", [])
+    if not isinstance(hosts, list) or any(not isinstance(h, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", h)
+                                          or not h.strip(".") for h in hosts):
+        raise ValueError("bilatu: source_html_hosts must be a list of hostnames")
+    data["source_html_hosts"] = tuple(h.lower().rstrip(".") for h in hosts)
+    seconds = data.get("research_deadline", Config.research_deadline)
+    if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
+        raise ValueError("bilatu: research_deadline must be positive and finite")
+    if data.get("search_strategy", "fallback") not in ("fallback", "merge"):
+        raise ValueError('bilatu: search_strategy is "fallback" or "merge"')
+    if not isinstance(data.get("adaptive_lanes", True), bool):
+        raise ValueError("bilatu: adaptive_lanes must be a boolean")
     if data.get("ladder", "crw-first") not in ("crw-first", "lane-first"):
         raise ValueError('bilatu: ladder is "crw-first" or "lane-first"')
     # A trawl handed a proxy per request still opens pages without it in its cheaper tiers (its
@@ -208,7 +236,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     # now; a missing one (not mounted yet) fails each use until it appears, never open.
     secrets = [("camofox_key_file", config.camofox_key_file)] + [
         (f"lane {lane.name!r} {name}", getattr(lane, name))
-        for lane in lanes for name in ("proxy_password_file", "trawl_proxy_file")]
+        for lane in lanes for name in ("proxy_password_file", "trawl_proxy_file", "crw_key_file", "trawl_key_file")]
     for what, secret in secrets:
         if secret and Path(secret).exists():
             read_secret(secret, what)

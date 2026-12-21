@@ -27,6 +27,20 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 | Pages that resist | [trawl](https://github.com/germondai/trawl), as a fallback |
 | Clicks and typing | [camofox-browser](https://github.com/redf0x1/camofox-browser): tabs, accessibility snapshots with element refs |
 
+## Research and ranking
+
+Use the MCP [research tool](docs/research.md) to search and read several sources in
+one call. It returns passages, headings, URLs and per-source failures. The
+[offline benchmark](docs/benchmark.md) compares answer retention and search
+quality with v0.16.4. Ordinary searches still use the first backend with results
+unless you enable [merged search](docs/search.md). Both modes support date
+filters and preferred sources.
+
+See [fetch metrics and adaptive routing](docs/fetch.md) for latency, cache hits,
+fallbacks and lane selection. Set `adaptive_lanes = false` to use the previous
+last-success policy alone. For Linux Docker, the experimental [Molebridge
+guard overlay](deploy/guard/README.md) filters destinations at both exits.
+
 ## What it adds
 
 - **Lanes.** A lane is one way out: a crw and/or a trawl whose traffic leaves through one exit,
@@ -113,7 +127,7 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   search only). No API key and no account. It is the fallback when the metasearch backend or its
   exit is down, and the only search with neither configured.
 - **Metrics.** `GET /metrics` (Prometheus text, no token, counts and times only): searches by
-  outcome (`ok`, `fallback`, `degraded`), each backend's answers (`results`, `empty`, `failed`),
+  outcome (`ok`, `fallback`, `merged`, `degraded`), each backend's answers (`results`, `empty`, `failed`),
   and when a search last found results and last came back degraded. `/healthz` shows the last
   search's outcome. Alert on `increase(bilatu_searches_total{outcome="degraded"}[15m])`.
 - **A deadline.** One fetch takes at most `fetch_deadline` seconds (90), its wait for a turn at
@@ -145,6 +159,26 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
   time matches nothing.
 - **One interface.** The MCP tools and the REST API share one cache and the same backends. MCP
   answers are clipped to `max_chars`; REST `/v1/fetch` returns the whole page unless asked for less.
+
+## Setup and diagnostics
+
+If you already have backends running, install Bilatu with Python 3.12 or later
+and run the following from the directory where the server will run.
+
+```sh
+pip install .
+bilatu --config bilatu.toml setup
+bilatu --config bilatu.toml doctor
+```
+
+Setup asks for existing VPN-routed services or a dedicated proxy lane, search
+providers, secret file paths and optional features. It creates a private TOML
+file and refuses to overwrite an existing path. Manual TOML still works.
+Doctor reads the configuration and secret files, checks optional tools, and
+sends a HEAD request to each configured service without following redirects.
+An HTTP 4xx demonstrates connectivity only. Verify proxy routing from the
+reader itself. Exit codes are 0 for reachable services, 1 for service or
+feature failures and 2 for invalid configuration or missing transport support.
 
 ## Quick start
 
@@ -222,7 +256,8 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 
 | Tool | Does |
 |---|---|
-| `search(query, limit, fresh)` | Results with title, URL, snippet and engines |
+| `search(query, limit, fresh, …)` | Results with titles, URLs, snippets, engines and available publication dates. See [filters](docs/search.md) |
+| `research(query, sources, max_chars, …)` | Read ranked sources and return cited excerpts within one budget |
 | `fetch(url, fresh, max_chars, query, toc, section, must_contain)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, or a phrase check), or why every lane refused it |
 | `crawl(url, limit, depth)` / `map_site(url)` | Several pages of a site / its links |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_screenshot`, `browse_close` | A real browser tab: open and act return its `url`, `title` and `next_offset` when the snapshot goes on; close fails when the browser did not close it |
@@ -235,7 +270,7 @@ REST (for apps):
 | `GET /v1/fetch?url=` | JSON with `markdown`, or `blocked`/`reason`/`error`/`tried` and status 502 (503 when Bilatu's backends are busy, 504 out of time) |
 | `GET /v1/raw?url=` | The page as the site sent it, with its content type. A feed reader can subscribe to `…/v1/raw?url=<feed>` |
 | `GET /healthz` | Liveness, no token; `search` is the last search's outcome |
-| `GET /metrics` | Prometheus counters, no token |
+| `GET /metrics` | Prometheus counters and histograms, no token |
 
 Fetched Markdown pages are tidied to drop skip links, share and ad lines, empty-alt images, menu link farms, copy-button text, and empty or link-only "related" sections.
 
@@ -378,6 +413,8 @@ ocr_lang = "eng"               # tesseract languages installed in the image
 name = "vpn-a"                 # tried first: tools inside a VPN sidecar's namespace
 crw = "http://lane-a:3000"
 trawl = "http://lane-a:8191"
+# crw_key_file = "/run/secrets/crw"       # matches the server's [auth] api_keys
+# trawl_key_file = "/run/secrets/trawl"   # when a bearer-auth gateway protects trawl
 
 [[lanes]]
 name = "mullvad-se"            # a Molebridge proxy-only exit

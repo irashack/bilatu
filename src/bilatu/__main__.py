@@ -21,11 +21,25 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8080)
     sub.add_parser("stdio", help="MCP over stdio, for a local client")
+    sub.add_parser("setup", help="write a new TOML configuration interactively")
+    sub.add_parser("doctor", help="check configuration and backend connectivity")
     rc = sub.add_parser("rerank-check", help="load the reranker model and rank two passages")
     rc.add_argument("model", nargs="?", default=None)
     oc = sub.add_parser("ocr-check", help="OCR the bundled two-page scanned PDF and check its words")
     oc.add_argument("pdf", nargs="?", default=None)
     args = p.parse_args(argv)
+    if args.cmd == "setup":
+        from .setup import wizard
+        raise SystemExit(wizard(args.config))
+    if args.cmd == "doctor":
+        import logging
+        from .setup import doctor
+        previous = logging.root.manager.disable
+        try:
+            logging.disable(logging.CRITICAL)  # configuration and transport exceptions can contain URLs
+            raise SystemExit(asyncio.run(doctor(args.config)))
+        finally:
+            logging.disable(previous)
     if args.cmd == "ocr-check":
         from .ocr import check
         return check(args.pdf)

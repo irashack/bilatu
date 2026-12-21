@@ -14,6 +14,8 @@ _LABELS = ("remove ads|advertisement|ad|sponsored|newsletter sign up|sign up for
 _CHROME = re.compile(rf"(?:{_LABELS})(?:\s+(?:{_LABELS}))*", re.I)
 _MULTI = re.compile(rf"(?:sources|{_LABELS})(?:\s+(?:sources|{_LABELS}))+", re.I)
 _COPY = re.compile(r"\s*([\w+#.-]{1,20}\s*)?(copy|copy code|copy to clipboard|use with ai\s*copy)\s*", re.I)
+_CODE_CAPTION = re.compile(r"\s*Language:\s*[\w+#.-]+\s+Filename(?::|\s)\s*[^\s`]+\s*", re.I)
+_PROSE_LINE = re.compile(r"(?:\d+[.)]\s+)?(?:[A-Z][A-Za-z ]{1,25}: )?[A-Z][a-z][\w ,.'’!?-]*[.!?]")
 _FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)[^`\n]*|~{3,}[^\n]*)$")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 _RELATED = re.compile("related|related stories|related articles|more stories|more from|you may also like|"
@@ -56,19 +58,27 @@ def _lines(markdown):
         i = len(result) - 1
         while i >= 0 and not result[i].strip():
             i -= 1
-        if i >= 0 and _COPY.fullmatch(result[i]):
+        if i >= 0 and (_COPY.fullmatch(result[i]) or _CODE_CAPTION.fullmatch(result[i])):
             del result[i]
         marker = opener[1][0]
         size = len(opener[1]) - len(opener[1].lstrip(marker))
         close = re.compile(rf" {{0,3}}{marker}{{{size},}}[ \t]*")
         block = [line]
+        closed = False
         for body in lines:
-            if len(block) == 1 and _COPY.fullmatch(body):
+            if len(block) == 1 and (_COPY.fullmatch(body) or _CODE_CAPTION.fullmatch(body)):
                 continue
             block.append(body)
             if close.fullmatch(body.rstrip("\r\n")):
+                closed = True
                 break
-        result.append("".join(block))
+        # Explicit language labels and incomplete fences keep their verbatim body.
+        content = [body.rstrip("\r\n") for body in block[1:-1] if body.strip()]
+        if (closed and not opener[1].lstrip(marker).strip() and content
+                and all(_PROSE_LINE.fullmatch(line) and len(line.split()) >= 7 for line in content)):
+            result.extend(block[1:-1])
+        else:
+            result.append("".join(block))
     return result
 
 

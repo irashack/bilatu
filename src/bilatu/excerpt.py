@@ -97,9 +97,15 @@ def head_tail(markdown: str, max_chars: int) -> str:
     return "\n\n".join(filter(None, (head, gap, tail)))[:max(0, max_chars)]
 
 
-def _tokens(text):
-    text = re.sub(r"\]\([^)]*\)|https?://\S+", " ", text.lower())
-    for word in re.findall(r"[^\W_]+", text):
+# Preserve offsets in the visible text so the same tokens can locate a passage.
+_HIDDEN = re.compile(r"\]\([^)]*\)|https?://\S+", re.I)
+_WORD = re.compile(r"[^\W_]+")
+
+
+def _word_spans(text):
+    visible = _HIDDEN.sub(lambda m: " " * len(m[0]), text)
+    for match in _WORD.finditer(visible):
+        word = match[0].lower()
         if len(word) <= 1 or word in STOPWORDS:
             continue
         if word.endswith("ies"):
@@ -108,7 +114,101 @@ def _tokens(text):
             word = word[:-2]
         elif word.endswith("s") and not word.endswith("ss"):
             word = word[:-1]
-        yield word
+        yield word, match.start(), match.end()
+
+
+def _tokens(text):
+    return (word for word, _, _ in _word_spans(text))
+
+
+def _clip_passage(text, size, query, inherited, lead):
+    lines = text.splitlines()
+    # Tables and fenced code keep their existing clipping rules.
+    if any(FENCE.match(line) or ("|" in line and TABLE_RULE.fullmatch(line)) for line in lines):
+        return _cut(text, size)
+
+    label = ""
+    if inherited and inherited not in lines and inherited not in lead.splitlines() and len(inherited) + 2 < size:
+        label = inherited + "\n\n"
+    prefix = _cut(text, size - len(label))
+    wanted = list(_tokens(query))
+    terms = set(wanted)
+    phrase = " " + " ".join(wanted) + " "
+    best = None
+    for sentence in re.finditer(r"[^\s].*?(?:[.!?](?=\s|$)|(?=\n)|$)", text):
+        if HEADING.match(sentence[0]):
+            continue
+        words = list(_word_spans(sentence[0]))
+        matches = [(word, start, end) for word, start, end in words if word in terms]
+        if not matches:
+            continue
+        normalized = " " + " ".join(word for word, _, _ in words) + " "
+        distinct = len({word for word, _, _ in matches})
+        score = (distinct, phrase in normalized)
+        if best is None or score > best[0]:
+            best = (score, sentence, matches)
+    if best is None:
+        return label + prefix if prefix else ""
+
+    _, sentence, matches = best
+    start, end = sentence.span()
+
+    heading_start = before = 0
+    heading = inherited
+    for offset, _, is_heading in _lines(text):
+        if offset >= start:
+            break
+        if is_heading:
+            heading_start = offset
+            heading, separator, _ = text[offset:].partition("\n")
+            before = offset + len(heading) + len(separator)
+    marker = "[…]"
+    label = heading + "\n\n" if heading and heading not in lead.splitlines() else ""
+    # Reserve both omission markers before selecting the body so the anchor survives rendering.
+    room = size - len(label) - 2 * (len(marker) + 1)
+    if room <= 0:
+        return prefix
+    if end - start > room:
+        # An oversized sentence may have matches far apart. Choose the densest run of
+        # query terms that fits, counting repeated words only once.
+        left = 0
+        counts = Counter()
+        best_window = (0, 0)
+        for right, (word, _, last) in enumerate(matches):
+            counts[word] += 1
+            while left <= right:
+                first, word_start, _ = matches[left]
+                if last - word_start <= room and counts[first] == 1:
+                    break
+                counts[first] -= 1
+                if not counts[first]:
+                    del counts[first]
+                left += 1
+            if left <= right:
+                first_offset = matches[left][1]
+                score = (len(counts), first_offset - last)
+                if score > best_window:
+                    best_window = score
+                    start, end = sentence.start() + first_offset, sentence.start() + last
+        if not best_window[0]:
+            return prefix
+
+    spare = room - (end - start)
+    body_start = max(before, start - spare // 2)
+    if body_start > before and not text[body_start - 1].isspace():
+        remainder = re.match(r"\S+", text[body_start:start])
+        if remainder:
+            body_start += remainder.end()
+    body_end = min(len(text), body_start + room)
+    if body_end < len(text) and not text[body_end].isspace():
+        remainder = re.search(r"\S+$", text[end:body_end])
+        if remainder:
+            body_end = end + remainder.start()
+    body = text[body_start:body_end].strip()
+    return label + " ".join(filter(None, (
+        marker if text[:heading_start].strip() or text[before:body_start].strip() else "", body,
+        marker if text[body_end:].strip() else "",
+    )))
 
 
 @dataclass
@@ -160,7 +260,10 @@ def _rank(chunks, query):
             for i, c in enumerate(counts):
                 tf = c[term]
                 scores[i] += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * lengths[i] / average))
-    return sorted((i for i, score in enumerate(scores) if score > 0), key=lambda i: (-scores[i], i))
+    # Keep strong alternatives while leaving room unused when only weak matches remain.
+    floor = max(scores, default=0) / 2
+    return sorted((i for i, score in enumerate(scores) if score > 0 and score >= floor),
+                  key=lambda i: (-scores[i], i))
 
 
 def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title: str = "") -> tuple[str, dict]:
@@ -221,10 +324,12 @@ def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title:
         if excess <= 0:
             kept += 1
             continue
-        if i == ranked[0] and (short := _cut(part, len(part) - excess)):
-            pieces[i] = short if i or len(short) > len(lead) else lead
-            kept += int(i != 0 or pieces[i] != lead)
-            break
+        if i == ranked[0]:
+            heading = chunks[i].headings[0] if chunks[i].headings else ""
+            if short := _clip_passage(part, len(part) - excess, query, heading, lead if i else ""):
+                pieces[i] = short
+                kept += 1
+                break
         if i:
             del pieces[i]
         else:

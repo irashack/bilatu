@@ -1,13 +1,13 @@
 [project]
 name = "bilatu"
-version = "0.16.4"
+version = "0.17.0"
 description = "Self-hosted search, fetch and browse for agents and apps: one REST and MCP server over VPN exits"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
   "mcp>=2.3,<3",
-  "httpx>=0.28,<1",
+  "httpx[socks]>=0.28,<1",
   "starlette>=1.0,<2",
   "uvicorn>=0.35,<1",
   # Callers' path patterns run with a timeout (paths.py).
@@ -16,7 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # The local reranker (config `rerank = true`); the image installs it and bakes in a model.
-rerank = ["onnxruntime>=1.20", "tokenizers>=0.20", "numpy>=2"]
+rerank = ["onnxruntime>=1.20", "tokenizers>=0.20,<1", "numpy>=2"]
 test = ["pytest>=8", "pytest-asyncio>=0.24", "tavily-python>=0.8", "firecrawl-py>=4.6"]
 
 [project.scripts]

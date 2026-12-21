@@ -12,7 +12,10 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Awaitable
+from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -21,6 +24,8 @@ from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, GONE, GONE_STA
                        TIMEOUT, Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
                        snapshot_markdown)
 from .htmlmd import html_markdown
+from .lane_history import LaneHistory
+from .metrics import Metrics
 from .tidy import tidy
 from .config import Config, Lane
 from .guard import Pacer, TargetRefused, TTLCache, check_landing, check_target, site_of
@@ -31,12 +36,23 @@ log = logging.getLogger("bilatu.fetch")
 RENDER_CLASS = re.compile(r"needs JavaScript|app shell|boilerplate page")
 
 
+@dataclasses.dataclass
+class FetchAttempts:
+    deadline: float | None
+    count: int = 0
+
+
+_attempts: ContextVar[FetchAttempts] = ContextVar("fetch_attempts")
+
+
 class Fetcher:
-    def __init__(self, cfg: Config, client: httpx.AsyncClient):
+    def __init__(self, cfg: Config, client: httpx.AsyncClient, metrics: Metrics | None = None):
         self.cfg = cfg
         self.client = client
+        self.metrics = metrics if metrics is not None else Metrics()
+        self.history = LaneHistory()
         self.pacer = Pacer(cfg.per_domain_interval)
-        self._inflight: dict[tuple, asyncio.Future] = {}
+        self._inflight: dict[tuple, tuple[asyncio.Future[Page], float]] = {}
         self.cache = TTLCache(cfg.cache_entries, cfg.cache_max_bytes, cfg.cache_max_page_bytes, size=page_bytes)
         self.memory: dict[str, str] = self._load_memory()
 
@@ -101,34 +117,75 @@ class Fetcher:
 
     async def fetch(self, url: str, raw: bool = False, fresh: bool = False, deadline: float | None = None) -> Page:
         """`deadline`: seconds this fetch may take in all, when less than fetch_deadline."""
-        better = sites.rewrite(url)
-        page = await self._fetch(better, raw, fresh, deadline)
-        if better != url and page.ok and not page.note:
-            page.note = f"read from {better} (the address asked for asks for a login)"
-        return page
+        started = time.monotonic()
+        limit = self.cfg.fetch_deadline if deadline is None else min(deadline, self.cfg.fetch_deadline)
+        expires = started + limit
+        outcome, reason = "failed", FAILED
+        try:
+            better = sites.rewrite(url)
+            page = await self._fetch(better, raw, fresh, expires, limit, deadline is not None)
+            if better != url and page.ok and not page.note:
+                page.note = f"read from {better} (the address asked for asks for a login)"
+            outcome, reason = metric_outcome(page)
+            return page
+        except TargetRefused:
+            reason = "target_refused"
+            raise
+        except asyncio.CancelledError:
+            outcome = reason = "cancelled"
+            raise
+        finally:
+            self.metrics.inc("bilatu_fetch_requests_total", outcome=outcome, reason=reason)
+            self.metrics.observe("bilatu_fetch_duration_seconds", time.monotonic() - started, outcome=outcome)
 
-    async def _fetch(self, url: str, raw: bool, fresh: bool, budget: float | None = None) -> Page:
-        url = await check_target(url, self.cfg.allow_private_targets)
+    async def _fetch(self, url: str, raw: bool, fresh: bool, deadline: float, limit: float, strict: bool) -> Page:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return fetch_timeout(url, limit, [])
+        try:
+            url = await asyncio.wait_for(check_target(url, self.cfg.allow_private_targets), left)
+        except TimeoutError:
+            return fetch_timeout(url, limit, ["validating the target: out of time"])
         key = ("raw" if raw else "md", url)
-        if not fresh and (hit := self.cache.get(key)) is not None:
+        hit = None if fresh else self.cache.get(key)
+        self.metrics.inc("bilatu_fetch_cache_total", result="bypass" if fresh else "hit" if hit else "miss")
+        if hit is not None:
             # A copy: a caller that sets a note or edits `tried` must not edit the cached page.
             return dataclasses.replace(hit, tried=list(hit.tried))
-        # Callers asking for a page that is already being fetched share that fetch's answer
-        # instead of queueing behind it at the site and fetching it again.
-        running = self._inflight.get(key)
-        if running is not None and not fresh:
+        if fresh:
+            return await self._run_fetch(url, key, raw, deadline, limit, strict)
+
+        shared = False
+        while (inflight := self._inflight.get(key)) is not None:
+            running, leader_deadline = inflight
+            if not shared:
+                self.metrics.inc("bilatu_fetch_shared_total")
+                shared = True
+            task = asyncio.current_task()
+            cancellations = task.cancelling()
             try:
-                page = await asyncio.shield(running)
-                return dataclasses.replace(page, tried=list(page.tried))
+                async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                    page = await asyncio.shield(running)
+            except TimeoutError:
+                return fetch_timeout(url, limit, ["waiting for the shared fetch: out of time"])
             except asyncio.CancelledError:
-                if not running.cancelled():
-                    raise                   # this caller was cancelled
-                # The fetch it waited on was cancelled (its caller's deadline): fetch it here.
+                if task.cancelling() > cancellations or not running.cancelled():
+                    raise
+                # The owner was cancelled. Recheck in case another waiter has taken over.
+                continue
+            if page.reason == TIMEOUT and leader_deadline < deadline and time.monotonic() >= leader_deadline:
+                # The first caller's budget ran out. Use what is left of this caller's budget.
+                continue
+            return dataclasses.replace(page, tried=list(page.tried))
+
+        if deadline <= time.monotonic():
+            return fetch_timeout(url, limit, ["waiting for the shared fetch: out of time"])
+        if shared and (hit := self.cache.get(key)) is not None:
+            return dataclasses.replace(hit, tried=list(hit.tried))
         future = asyncio.get_running_loop().create_future()
-        if not fresh:
-            self._inflight[key] = future
+        self._inflight[key] = future, deadline
         try:
-            page = await self._fetch_uncached(url, key, raw, budget)
+            page = await self._run_fetch(url, key, raw, deadline, limit, strict)
         except Exception as exc:
             future.set_exception(exc)
             future.exception()              # retrieved: no warning when nobody was waiting
@@ -140,20 +197,27 @@ class Fetcher:
             future.set_result(page)
             return page
         finally:
-            if self._inflight.get(key) is future:
-                del self._inflight[key]
+            del self._inflight[key]
 
-    async def _fetch_uncached(self, url: str, key: tuple, raw: bool, budget: float | None = None) -> Page:
+    async def _run_fetch(self, url: str, key: tuple, raw: bool, deadline: float, limit: float, strict: bool) -> Page:
+        token = _attempts.set(FetchAttempts(deadline if strict else None))
+        try:
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic()) if strict else None):
+                return await self._fetch_uncached(url, key, raw, deadline, limit)
+        except TimeoutError:
+            return fetch_timeout(url, limit, [])
+        finally:
+            _attempts.reset(token)
+
+    async def _fetch_uncached(self, url: str, key: tuple, raw: bool, deadline: float, limit: float) -> Page:
         site = site_of(url)
         tried: list[str] = []
         causes: list[str] = []      # why each failed step failed (step_cause)
         last: Page | None = None
-        limit = min(budget, self.cfg.fetch_deadline) if budget else self.cfg.fetch_deadline
-        deadline = time.monotonic() + limit
 
         def out_of_time(what: str) -> Page:
             tried.append(f"{what}: out of time ({limit:g} s for the whole fetch)")
-            return Page(url, error=f"ran out of time after {limit:g} s", tried=tried, reason=TIMEOUT)
+            return fetch_timeout(url, limit, tried)
 
         try:
             turn = await asyncio.wait_for(self.pacer(site), max(0.0, deadline - time.monotonic()))
@@ -183,6 +247,7 @@ class Fetcher:
             needs_render = False
             browsed = False
             first = self.remembered(site, raw)
+            remembered = first
             if first is not None and first[1] == "browser":
                 # A browser read this site last time: it goes first, and the ladder follows.
                 browsed = True
@@ -192,6 +257,10 @@ class Fetcher:
                 causes.append(step_cause(page))
             elif first is not None:
                 lane, tool = first
+                if self.cfg.adaptive_lanes and tool != "render":
+                    candidates = self._ordered_lanes(site, tool, first=lane)
+                    lane = candidates[0]
+                    first = lane, tool
                 steps = [first] + [s for s in steps if s != first]
                 if tool == "render":
                     rendered.add(lane.name)
@@ -202,14 +271,15 @@ class Fetcher:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return out_of_time(f"{lane.name}/{tool}")
-                cap = {"crw": self.cfg.crw_timeout, "trawl": self.cfg.trawl_timeout,
-                       "render": self.cfg.crw_timeout + self.cfg.render_wait_ms / 1000}[tool]
+                tool_timeout = {"crw": self.cfg.crw_timeout, "trawl": self.cfg.trawl_timeout,
+                                "render": self.cfg.crw_timeout + self.cfg.render_wait_ms / 1000}[tool]
+                cap = tool_timeout
                 if i < len(steps):
                     # Steps remain: leave them part of the time (half of what is left, up to
                     # STEP_RESERVE s), so one slow lane can't use up a short deadline.
                     cap = min(cap, max(left - min(left / 2, STEP_RESERVE), 1.0))
                 try:
-                    page = await asyncio.wait_for(self._one(lane, tool, url, raw, site), min(left, cap))
+                    page = await self._lane_attempt(lane, tool, url, raw, site, min(left, cap), tool_timeout)
                 except asyncio.TimeoutError:
                     if cap >= left:
                         return out_of_time(f"{lane.name}/{tool}")
@@ -217,7 +287,7 @@ class Fetcher:
                     page = Page(url, error=f"no answer in {cap:g} s", reason=TIMEOUT)
                 # A redirect to a private address: refuse, and ask no other lane.
                 await check_landing(page.landed, self.cfg.allow_private_targets)
-                mark = " (worked last time)" if i == 1 and first is not None and (lane, tool) == first else ""
+                mark = " (worked last time)" if i == 1 and remembered == (lane, tool) else ""
                 tried.append(f"{lane.name}/{tool}{mark}: {'ok' if page.ok else (page.error or 'empty page')}"[:160])
                 last = page
                 if not page.ok:
@@ -289,7 +359,7 @@ class Fetcher:
             tried.append(f"camofox/browser{mark}: out of time")
             return Page(url, error="out of time", reason=TIMEOUT)
         try:
-            page = await asyncio.wait_for(self._browser(url), left)
+            page = await self._measure_attempt("camofox", "browser", asyncio.wait_for(self._browser(url), left))
         except asyncio.TimeoutError:
             page = Page(url, error=f"no answer in {left:.0f} s", reason=TIMEOUT)
         except TargetRefused:
@@ -303,7 +373,7 @@ class Fetcher:
     async def _discourse(self, url: str, site: str, deadline: float) -> tuple[Page, Lane] | None:
         """Every post of a Discourse topic from its raw view, through the site's first crw, or None
         when that view doesn't answer as Discourse's (the page itself is fetched then)."""
-        lane = next((lane for lane in self.lanes_for(site) if lane.crw), None)
+        lane = next(iter(self._ordered_lanes(site, "crw")), None)
         if lane is None:
             return None
         pages: list[str] = []
@@ -317,8 +387,9 @@ class Fetcher:
                 interrupted = n if pages else 0
                 break
             try:
-                page = await asyncio.wait_for(self._one(lane, "crw", sites.discourse_raw(url, n), True, site),
-                                              min(left, self.cfg.crw_timeout))
+                page = await self._lane_attempt(lane, "crw", sites.discourse_raw(url, n), True, site,
+                                                min(left, self.cfg.crw_timeout), self.cfg.crw_timeout,
+                                                continuation=n > 1)
             except asyncio.TimeoutError:
                 interrupted = n if pages else 0
                 break
@@ -349,15 +420,16 @@ class Fetcher:
     # --- site routes: a site's own structured view, before the page itself -------------------
 
     async def _lane_raw(self, url: str, site: str, deadline: float, tried: list[str], label: str,
-                        lanes: int = 9) -> tuple[Page, Lane] | None:
+                        lanes: int = 9, *, continuation: bool = False) -> tuple[Page, Lane] | None:
         """`url` as sent, through the first `lanes` crws that answer it (remembered lane first)."""
-        for lane in [lane for lane in self.lanes_for(site) if lane.crw][:lanes]:
+        for i, lane in enumerate(self._ordered_lanes(site, "crw")[:lanes]):
             left = deadline - time.monotonic()
             if left <= 1:
                 tried.append(f"{label}: out of time")
                 break
             try:
-                page = await asyncio.wait_for(self._one(lane, "crw", url, True, site), min(left, self.cfg.crw_timeout))
+                page = await self._lane_attempt(lane, "crw", url, True, site, min(left, self.cfg.crw_timeout),
+                                                self.cfg.crw_timeout, continuation=continuation and i == 0)
             except asyncio.TimeoutError:
                 page = Page(url, error=f"no answer in {min(left, self.cfg.crw_timeout):.0f} s")
             await check_landing(page.landed, self.cfg.allow_private_targets)
@@ -382,7 +454,7 @@ class Fetcher:
         note = "the question and its answers by votes, from the Stack Exchange API"
         if question[0].get("answer_count"):
             more = await self._lane_raw(stackexchange.answers_api(api_site, qid), site, deadline, tried,
-                                        "Stack Exchange answers", lanes=1)
+                                        "Stack Exchange answers", lanes=1, continuation=True)
             found = stackexchange.items(more[0].raw or more[0].markdown) if more else None
             if found is None:
                 note = "the question from the Stack Exchange API; its answers could not be read"
@@ -409,14 +481,13 @@ class Fetcher:
         why = "the video has no captions" if not found else ""
         how = "lanes"
         if track and (turl := youtube.track_url(track["url"])):
-            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1)
+            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1, continuation=True)
             segs = youtube.segments(cap[0].raw or cap[0].markdown) if cap else []
             if not segs:
                 why = "YouTube sent the caption track empty"
         if track and not segs and self.cfg.camofox and deadline - time.monotonic() > 10:
             try:
-                b_track, b_segs, b_why = await asyncio.wait_for(self._youtube_browser(vid),
-                                                                deadline - time.monotonic() - 2)
+                b_track, b_segs, b_why = await self._youtube_browser_attempt(vid, deadline)
             except asyncio.TimeoutError:
                 b_track, b_segs, b_why = None, [], "the browser ran out of time"
             except TargetRefused:
@@ -434,6 +505,18 @@ class Fetcher:
                 if segs else f"description only: {why}")
         return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=page.via,
                     title=title, note=note, partial=not segs), lane
+
+    async def _youtube_browser_attempt(self, vid: str, deadline: float):
+        result = None
+
+        async def read() -> Page:
+            nonlocal result
+            result = await asyncio.wait_for(self._youtube_browser(vid), deadline - time.monotonic() - 2)
+            _, segments, error = result
+            return Page("", markdown="captions" if segments else "", error=error)
+
+        await self._measure_attempt("camofox", "youtube", read())
+        return result
 
     async def _youtube_browser(self, vid: str):
         """(track, segments, why not) from YouTube's player API asked inside the watch page."""
@@ -464,8 +547,12 @@ class Fetcher:
         if not thread or not self.cfg.camofox:
             return None
         left = deadline - time.monotonic() - 2
+        if left <= -2:
+            return None
         try:
-            page = await asyncio.wait_for(self._reddit_browser(url, thread, deadline), max(1.0, left))
+            page = await self._measure_attempt("camofox", "reddit",
+                                               asyncio.wait_for(self._reddit_browser(url, thread, deadline),
+                                                                min(left + 2, max(1.0, left))))
         except asyncio.TimeoutError:
             page = Page(url, error="out of time")
         except TargetRefused:
@@ -537,18 +624,17 @@ class Fetcher:
     async def _scanned_pdf(self, url: str, key, tried: list[str], raw: bool) -> Page:
         """A PDF every tool downloaded but that is page images: OCR it, or say why not. Never
         `blocked`: nothing refused us."""
-        def failed(why: str) -> Page:
-            tried.append(f"ocr: {why}"[:160])
-            return Page(url, status=200, error=f"scanned PDF with no text layer; {why}", reason="pdf_scanned",
-                        tried=tried)
         if raw:
-            return failed("raw mode returns no OCR text")
+            return scanned_pdf_failure(url, tried, "raw mode returns no OCR text")
         if not self.cfg.ocr:
-            return failed("OCR is off")
+            return scanned_pdf_failure(url, tried, "OCR is off")
         if not self.cfg.camofox:
-            return failed("OCR needs camofox-browser to download it")
+            return scanned_pdf_failure(url, tried, "OCR needs camofox-browser to download it")
         if missing := ocr.available():
-            return failed(f"OCR tools missing ({missing})")
+            return scanned_pdf_failure(url, tried, f"OCR tools missing ({missing})")
+        return await self._measure_attempt("camofox", "ocr", self._ocr_page(url, key, tried))
+
+    async def _ocr_page(self, url: str, key: tuple, tried: list[str]) -> Page:
         # One budget for the download and every page. The download is cut off at it; OCR keeps
         # the pages it read when time runs out (ocr_pdf owns that deadline).
         deadline = time.monotonic() + self.cfg.ocr_timeout
@@ -556,15 +642,16 @@ class Fetcher:
             try:
                 data = await asyncio.wait_for(self._pdf_bytes(url), self.cfg.ocr_timeout)
             except asyncio.TimeoutError:
-                return failed(f"the download ran out of time ({self.cfg.ocr_timeout:g} s)")
+                return scanned_pdf_failure(url, tried, f"the download ran out of time ({self.cfg.ocr_timeout:g} s)")
             text, done, total = await ocr.ocr_pdf(data, self.cfg.ocr_max_pages, deadline - time.monotonic(),
                                                   self.cfg.ocr_max_pixels, self.cfg.ocr_lang)
         except TargetRefused:
             raise
         except ocr.OcrError as exc:
-            return failed(str(exc))
+            return scanned_pdf_failure(url, tried, str(exc))
         except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
-            return failed(_scrub(f"could not download it in the browser: {type(exc).__name__}: {exc}"[:200]))
+            why = _scrub(f"could not download it in the browser: {type(exc).__name__}: {exc}"[:200])
+            return scanned_pdf_failure(url, tried, why)
         note = f"no text layer, OCR'd ({done} of {total} pages)"
         tried.append(f"ocr: {note}")
         # Stopped before the page cap (OCR ran out of time): cut short, so not cached, and the
@@ -601,23 +688,79 @@ class Fetcher:
                 return lane
         raise RuntimeError("crawl and map need a lane with a crw")
 
+    def _ordered_lanes(self, site: str, tool: str, first: Lane | None = None) -> list[Lane]:
+        lanes = [lane for lane in self.lanes_for(site) if getattr(lane, tool)]
+        if first is not None:
+            lanes.remove(first)
+            lanes.insert(0, first)
+        if self.cfg.adaptive_lanes:
+            lanes = self.history.order(lanes, lambda lane: tool, time.monotonic())
+        return lanes
+
     def steps(self, site: str) -> list[tuple[Lane, str]]:
-        """(lane, tool) in the order they are tried for `site`: the site's remembered lane first."""
-        lanes = self.lanes_for(site)
+        """The site's lane and tool order, adjusted for recent performance."""
         if self.cfg.ladder == "lane-first":
+            lanes = self.lanes_for(site)
+            if self.cfg.adaptive_lanes:
+                lanes = self.history.order(lanes, lambda lane: "crw" if lane.crw else "trawl", time.monotonic())
             return [(lane, tool) for lane in lanes for tool in ("crw", "trawl") if getattr(lane, tool)]
-        return ([(lane, "crw") for lane in lanes if lane.crw]
-                + [(lane, "trawl") for lane in lanes if lane.trawl])
+        return [(lane, tool) for tool in ("crw", "trawl") for lane in self._ordered_lanes(site, tool)]
+
+    async def _lane_attempt(self, lane: Lane, tool: str, url: str, raw: bool, site: str,
+                            cap: float, tool_timeout: float, *, continuation: bool = False) -> Page:
+        return await self._measure_attempt(lane.name, tool,
+                                           asyncio.wait_for(self._one(lane, tool, url, raw, site), cap),
+                                           lane_health=not continuation, timeout_is_signal=cap >= tool_timeout,
+                                           continuation=continuation)
+
+    async def _measure_attempt(self, lane: str, tool: str, read: Awaitable[Page], *, lane_health: bool = False,
+                               timeout_is_signal: bool = True, continuation: bool = False) -> Page:
+        attempts = _attempts.get()
+        if attempts.count and not continuation:
+            self.metrics.inc("bilatu_fetch_fallback_steps_total", lane=lane, tool=tool)
+        attempts.count += 1
+        started = time.monotonic()
+        if self.cfg.adaptive_lanes and lane_health:
+            self.history.start(lane, tool, started)
+        signal = False
+        outcome, reason = "failed", FAILED
+        try:
+            page = await read
+            outcome, reason = metric_outcome(page)
+            signal = page.ok or reason in RETRYABLE
+            return page
+        except TimeoutError:
+            reason = TIMEOUT
+            signal = timeout_is_signal
+            raise
+        except TargetRefused:
+            reason = "target_refused"
+            raise
+        except asyncio.CancelledError:
+            if attempts.deadline is not None and attempts.deadline <= time.monotonic():
+                reason = TIMEOUT
+            else:
+                outcome = reason = "cancelled"
+            raise
+        finally:
+            now = time.monotonic()
+            self.metrics.inc("bilatu_fetch_attempts_total", lane=lane, tool=tool, outcome=outcome, reason=reason)
+            self.metrics.observe("bilatu_fetch_attempt_duration_seconds", now - started, lane=lane, tool=tool)
+            if self.cfg.adaptive_lanes and lane_health and signal:
+                self.history.record(lane, tool, now, now - started, outcome == "ok")
 
     async def _one(self, lane: Lane, tool: str, url: str, raw: bool, site: str = "") -> Page:
         try:
+            # Request the source on the first read for configured hosts. A second
+            # fetch might return a different document and would double site traffic.
+            source = raw or (urlsplit(url).hostname or "").rstrip(".") in self.cfg.source_html_hosts
             if tool == "crw":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=raw)
+                page = await Crw(lane.crw, self.client, lane.backend_key("crw")).scrape(url, raw=source)
             elif tool == "render":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=raw, renderer=self.cfg.render_renderer,
+                page = await Crw(lane.crw, self.client, lane.backend_key("crw")).scrape(url, raw=source, renderer=self.cfg.render_renderer,
                                                                wait_for=self.cfg.render_wait_ms)
             else:
-                page = await Trawl(lane.trawl, self.client).scrape(url, proxy=lane.trawl_proxy(site))
+                page = await Trawl(lane.trawl, self.client, lane.backend_key("trawl")).scrape(url, proxy=lane.trawl_proxy(site))
             if not raw and page.raw and not page.markdown:
                 page.markdown = html_markdown(page.raw)
                 if tool == "trawl" and (chars := readable_chars(page.markdown)) < 200:
@@ -671,6 +814,23 @@ def html_to_text(html: str) -> str:
 
 # Seconds at most that a step leaves for the steps after it (see the ladder in _fetch).
 STEP_RESERVE = 15.0
+
+
+def scanned_pdf_failure(url: str, tried: list[str], why: str) -> Page:
+    tried.append(f"ocr: {why}"[:160])
+    return Page(url, status=200, error=f"scanned PDF with no text layer; {why}", reason="pdf_scanned", tried=tried)
+
+
+def fetch_timeout(url: str, limit: float, tried: list[str]) -> Page:
+    return Page(url, error=f"ran out of time after {limit:g} s", tried=tried, reason=TIMEOUT)
+
+
+def metric_outcome(page: Page) -> tuple[str, str]:
+    if page.ok:
+        return "ok", "none"
+    if page.reason in ("pdf_scanned", "needs_render"):
+        return "failed", page.reason
+    return "failed", step_cause(page)
 
 
 def step_cause(page: Page) -> str:
