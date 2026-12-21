@@ -45,3 +45,23 @@ def test_table_keeps_header_and_first_column():
             '<tbody><tr><th>Example 1<td>128 GB<tr><th>Example 2<td>256 GB</tbody></table>')
     assert html_markdown(html) == (
         "| Phone | Storage |\n| --- | --- |\n| Example 1 | 128 GB |\n| Example 2 | 256 GB |")
+
+
+async def test_source_html_host_preserves_first_column_and_header_in_one_read(tmp_path):
+    import httpx
+    from bilatu.config import load
+    from bilatu.fetcher import Fetcher
+    from test_bilatu import crw_ok, transport
+
+    config = tmp_path / "bilatu.toml"
+    config.write_text('source_html_hosts=["Docs.Example"]\nallow_private_targets=true\n'
+                      '[[lanes]]\nname="fixture"\ncrw="http://crw"')
+    source = ("<main><h1>Product comparison and storage conditions</h1><p>Keep the fruit cool for longer storage.</p>"
+              "<table><tr><th>Fruit</th><th>Temperature</th></tr>"
+              "<tr><th>Pear</th><td>4 C</td></tr></table></main>")
+    calls = []
+    route = {("crw", "/v1/scrape"): crw_ok(md="4 C", raw=source)}
+    async with httpx.AsyncClient(transport=transport(route, calls)) as client:
+        page = await Fetcher(load(config), client).fetch("https://docs.example/storage")
+    assert page.ok and "| Fruit | Temperature |" in page.markdown and "| Pear | 4 C |" in page.markdown
+    assert len(calls) == 1

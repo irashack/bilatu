@@ -117,3 +117,18 @@ def test_lane_history_expiration_bound_location_and_affinity():
     assert order([a, located], 500) == [a, located]
     affine = [Lane(name, f"http://{name}", session_per_site=True) for name in ("a", "b")]
     assert order(affine, 500) == affine
+
+
+def test_lane_history_discovers_unmeasured_peers_without_repeating_the_probe():
+    from bilatu.lane_history import DISCOVERY_SAMPLES
+
+    history = LaneHistory()
+    a, b = (Lane(name, f"http://{name}") for name in ("a", "b"))
+    for i in range(DISCOVERY_SAMPLES):
+        assert history.order([a, b], lambda _: "crw", i) == [a, b]
+        history.record("a", "crw", i, .7, True)
+    assert history.order([a, b], lambda _: "crw", 10) == [b, a]
+    history.start("b", "crw", 10)
+    assert history.order([a, b], lambda _: "crw", 10) == [a, b]
+    history.record("b", "crw", 10.1, .1, True)
+    assert history.order([a, b], lambda _: "crw", 11) == [b, a]

@@ -45,7 +45,7 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
     if budget < 512:
         raise ValueError("research needs at least 512 characters")
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + state.cfg.fetch_deadline
+    deadline = loop.time() + min(state.cfg.fetch_deadline, state.cfg.research_deadline)
     out = {"sources": [], "unavailable": [], "partial": False}
     try:
         async with asyncio.timeout_at(deadline):
@@ -86,7 +86,10 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
                     "partial": page.partial}
             if page.landed and page.landed != url:
                 item["landed"] = page.landed
-            room = (budget - _size(out)) // remaining - _size(item) - 4
+            # Under very small budgets favor higher-ranked pages over a long
+            # list of omitted items crowding out all the evidence.
+            free = budget - _size(out)
+            room = min(free, max(384, free // remaining)) - _size(item) - 4
             remaining -= 1
             passage = _passage(page, query, room) if room > 0 else {}
             if passage:

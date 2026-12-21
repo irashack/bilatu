@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Awaitable
 from contextvars import ContextVar
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -750,10 +751,13 @@ class Fetcher:
 
     async def _one(self, lane: Lane, tool: str, url: str, raw: bool, site: str = "") -> Page:
         try:
+            # Request the source on the first read for configured hosts. A second
+            # fetch might return a different document and would double site traffic.
+            source = raw or (urlsplit(url).hostname or "").rstrip(".") in self.cfg.source_html_hosts
             if tool == "crw":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=raw)
+                page = await Crw(lane.crw, self.client).scrape(url, raw=source)
             elif tool == "render":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=raw, renderer=self.cfg.render_renderer,
+                page = await Crw(lane.crw, self.client).scrape(url, raw=source, renderer=self.cfg.render_renderer,
                                                                wait_for=self.cfg.render_wait_ms)
             else:
                 page = await Trawl(lane.trawl, self.client).scrape(url, proxy=lane.trawl_proxy(site))

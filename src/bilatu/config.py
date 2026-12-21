@@ -99,6 +99,9 @@ class Config:
     search_deadline: float = 60.0
     search_strategy: str = "fallback"
     adaptive_lanes: bool = True
+    research_deadline: float = 55.0
+    # Exact hostnames where crw's Markdown omits original table cells or code markup.
+    source_html_hosts: tuple[str, ...] = ()
     camofox: str | None = None
     # A file holding camofox-browser's API key (its CAMOFOX_API_KEY), sent as a Bearer token.
     camofox_key_file: str | None = None
@@ -185,6 +188,14 @@ def load(path: str | os.PathLike | None = None) -> Config:
     names = [lane.name for lane in lanes]
     if len(set(names)) != len(names):
         raise ValueError("bilatu: lane names must be unique")
+    hosts = data.get("source_html_hosts", [])
+    if not isinstance(hosts, list) or any(not isinstance(h, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", h)
+                                          or not h.strip(".") for h in hosts):
+        raise ValueError("bilatu: source_html_hosts must be a list of hostnames")
+    data["source_html_hosts"] = tuple(h.lower().rstrip(".") for h in hosts)
+    seconds = data.get("research_deadline", Config.research_deadline)
+    if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
+        raise ValueError("bilatu: research_deadline must be positive and finite")
     if data.get("search_strategy", "fallback") not in ("fallback", "merge"):
         raise ValueError('bilatu: search_strategy is "fallback" or "merge"')
     if not isinstance(data.get("adaptive_lanes", True), bool):

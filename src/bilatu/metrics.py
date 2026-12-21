@@ -9,7 +9,7 @@ FETCH_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 40, 60, 9
 
 HELP = {
     "bilatu_searches_total": ("counter", "Searches that reached the backends, by outcome: ok (the first "
-                              "backend found results), fallback (a later one did), degraded (none did)."),
+                              "backend found results), fallback (a later one did), merged, degraded (none did)."),
     "bilatu_search_backend_answers_total": ("counter", "Search backends' answers, by backend and result "
                                             "(results, empty, failed)."),
     "bilatu_search_last_ok_timestamp_seconds": ("gauge", "When a search last found results (Unix time)."),

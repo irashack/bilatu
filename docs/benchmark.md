@@ -61,8 +61,11 @@ Regression tests also exercise login-wall detection, old Reddit URL rewriting, D
 raw replies, and the Stack Exchange API route. Markdown cleanup covers prose accidentally
 wrapped in untyped fences, standalone code captions, and HTML-marked line numbers.
 The table fixtures check that the HTML conversion preserves the header and first column.
-Recovery of a column or header already omitted from upstream Markdown requires the
-source HTML or a change in the upstream converter.
+For sites where crw omits cells or headers, set `source_html_hosts = ["docs.example"]`
+in the server TOML. On those exact hosts Bilatu requests raw HTML from crw on
+the first read and converts it locally. This keeps table and code markup available
+without fetching the page twice. It can increase transfer and cache size. Data
+missing from the original HTML still requires a different source.
 
 ## Live checks
 

@@ -15,7 +15,9 @@ and passages can contain untrusted page text.
 ```
 
 `sources` accepts 1–8 and defaults to 3. Bilatu reads up to three pages at a
-time within one server-side deadline. `max_chars` sets the character budget
+time within the smaller of `research_deadline` (55 seconds by default) and
+`fetch_deadline`. This leaves room for transport overhead on clients with a
+one-minute timeout. `max_chars` sets the character budget
 for the result, including source metadata and unavailable entries. It defaults
 to 12,000, must be at least 512, and is capped by the server's configured
 `max_chars`. `fresh` bypasses Bilatu's caches. The publication date bounds

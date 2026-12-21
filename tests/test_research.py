@@ -41,3 +41,20 @@ async def test_research_distinguishes_failures_and_no_match():
     assert data["partial"] and len(data["sources"]) == 1
     assert [u["reason"] for u in data["unavailable"]] == ["timeout", "gone", "no_match"]
     await state.client.aclose()
+
+
+async def test_small_budget_preserves_first_source_and_stops_slow_search():
+    mcp, state = build(cfg(research_deadline=.1))
+    urls = [f"https://s{i}.example/" for i in range(8)]
+    state.search = AsyncMock(return_value=[{"url": url} for url in urls])
+    state.fetcher.fetch = AsyncMock(return_value=Page(urls[0], markdown="WAL handles one writer."))
+    result = await mcp.call_tool("research", {"query": "WAL", "sources": 8, "max_chars": 512})
+    assert len(result.content[0].text) <= 512
+    assert json.loads(result.content[0].text)["sources"][0]["url"] == urls[0]
+
+    async def slow_search(*args, **kwargs):
+        await asyncio.sleep(2)
+    state.search = slow_search
+    result = await mcp.call_tool("research", {"query": "WAL"})
+    assert json.loads(result.content[0].text)["reason"] == "search_timeout"
+    await state.client.aclose()

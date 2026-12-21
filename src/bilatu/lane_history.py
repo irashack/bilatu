@@ -10,6 +10,7 @@ from .config import Lane
 WINDOW = 300.0
 SAMPLES = 16
 PROBE_INTERVAL = 60.0
+DISCOVERY_SAMPLES = 4
 
 
 class LaneHistory:
@@ -35,11 +36,15 @@ class LaneHistory:
                 ordered.extend(peers)
                 continue
             health = {lane.name: self._health(lane.name, tool_for(lane), now) for lane in peers}
-            fastest = min((latency for rate, latency, _ in health.values()
+            fastest = min((latency for rate, latency, _, _ in health.values()
                            if rate >= .75 and latency is not None), default=None)
+            established = any(count >= DISCOVERY_SAMPLES for _, _, _, count in health.values())
 
             def priority(lane: Lane) -> int:
-                success_rate, latency, age = health[lane.name]
+                success_rate, latency, age, samples = health[lane.name]
+                if established and samples == 0 and age >= PROBE_INTERVAL:
+                    # Sample an untouched peer after the existing order has had time to settle.
+                    return -1
                 slow = fastest is not None and latency is not None and latency > fastest * 1.5 + .02
                 if success_rate < .75 or slow:
                     # An idle lane gets another turn, even if its previous sample was a failure.
@@ -49,15 +54,15 @@ class LaneHistory:
             ordered.extend(sorted(peers, key=priority))
         return ordered
 
-    def _health(self, lane: str, tool: str, now: float) -> tuple[float, float | None, float]:
+    def _health(self, lane: str, tool: str, now: float) -> tuple[float, float | None, float, int]:
         samples = self._history.get((lane, tool))
+        last_start = self._last_start.get((lane, tool), float("-inf"))
+        if samples:
+            while samples and now - samples[0][0] >= WINDOW:
+                samples.popleft()
         if not samples:
-            return 1.0, None, 0.0
-        while samples and now - samples[0][0] >= WINDOW:
-            samples.popleft()
-        if not samples:
-            return 1.0, None, 0.0
+            return 1.0, None, now - last_start, 0
         successes = [duration for _, duration, ok in samples if ok]
         latency = sum(successes) / len(successes) if successes else None
-        latest = max(samples[-1][0], self._last_start.get((lane, tool), 0.0))
-        return len(successes) / len(samples), latency, now - latest
+        latest = max(samples[-1][0], last_start)
+        return len(successes) / len(samples), latency, now - latest, len(samples)

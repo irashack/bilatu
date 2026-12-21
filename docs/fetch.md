@@ -57,7 +57,8 @@ Bilatu starts from the configured tool order and the site's last successful lane
 Among eligible lanes with the same location and tool, it favors peers that have answered
 more reliably and quickly. Bilatu keeps session-affine lanes in their existing order.
 It uses up to 16 recent completed samples per lane and tool over five minutes, with a
-probe after a deprioritized lane has been idle for a minute. Backend saturation, service
+probe after a deprioritized lane has been idle for a minute. Once a lane has four observations,
+Bilatu can also sample a peer with no recent measurements. Backend saturation, service
 timeouts, and unavailability count toward lane health. Site refusals and timeouts imposed
 by a shorter caller budget do not. The fetch can still try any configured fallback within
 the caller's remaining budget.
