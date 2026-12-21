@@ -755,12 +755,12 @@ class Fetcher:
             # fetch might return a different document and would double site traffic.
             source = raw or (urlsplit(url).hostname or "").rstrip(".") in self.cfg.source_html_hosts
             if tool == "crw":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=source)
+                page = await Crw(lane.crw, self.client, lane.backend_key("crw")).scrape(url, raw=source)
             elif tool == "render":
-                page = await Crw(lane.crw, self.client).scrape(url, raw=source, renderer=self.cfg.render_renderer,
+                page = await Crw(lane.crw, self.client, lane.backend_key("crw")).scrape(url, raw=source, renderer=self.cfg.render_renderer,
                                                                wait_for=self.cfg.render_wait_ms)
             else:
-                page = await Trawl(lane.trawl, self.client).scrape(url, proxy=lane.trawl_proxy(site))
+                page = await Trawl(lane.trawl, self.client, lane.backend_key("trawl")).scrape(url, proxy=lane.trawl_proxy(site))
             if not raw and page.raw and not page.markdown:
                 page.markdown = html_markdown(page.raw)
                 if tool == "trawl" and (chars := readable_chars(page.markdown)) < 200:

@@ -519,7 +519,7 @@ class Firecrawl:
 
         async def run() -> None:
             try:
-                status, pages = await Crw(lane.crw, self.state.client).crawl_job(url, ask, depth)
+                status, pages = await Crw(lane.crw, self.state.client, lane.backend_key("crw")).crawl_job(url, ask, depth)
                 budget = self.cfg.max_chars
                 for p in pages:
                     if len(job.data) >= limit:

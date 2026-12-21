@@ -193,7 +193,7 @@ class State:
         reserve = min(timeout / 3, MAP_FALLBACK_RESERVE)
         try:
             lane = self.fetcher.crw_lane(site_of(url))
-            links = await asyncio.wait_for(Crw(lane.crw, self.client).map(url, want, timeout=timeout - reserve),
+            links = await asyncio.wait_for(Crw(lane.crw, self.client, lane.backend_key("crw")).map(url, want, timeout=timeout - reserve),
                                            timeout - reserve)
             if links:
                 return links[:want]
@@ -395,7 +395,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     async def crawl(url: str, limit: int = 10, depth: int = 1) -> list[dict]:
         url = await check_target(url, cfg.allow_private_targets)
         lane = state.fetcher.crw_lane(site_of(url))
-        pages = await Crw(lane.crw, state.client).crawl(url, max(1, min(limit, 50)), max(0, min(depth, 3)))
+        pages = await Crw(lane.crw, state.client, lane.backend_key("crw")).crawl(url, max(1, min(limit, 50)), max(0, min(depth, 3)))
         kept = []
         for p in pages:
             try:

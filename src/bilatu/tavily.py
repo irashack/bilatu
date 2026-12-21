@@ -330,7 +330,7 @@ class Tavily:
             raw = "https://" + raw
         url = await check_target(raw, self.cfg.allow_private_targets)
         lane = self.state.fetcher.crw_lane(site_of(url))
-        return url, Crw(lane.crw, self.state.client)
+        return url, Crw(lane.crw, self.state.client, lane.backend_key("crw"))
 
     async def crawl(self, body: dict) -> dict:
         started = time.monotonic()

@@ -315,8 +315,9 @@ class SearXNG:
 
 
 class Crw:
-    def __init__(self, base: str, client: httpx.AsyncClient):
+    def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
         self.base, self.client = base.rstrip("/"), client
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     async def scrape(self, url: str, raw: bool = False, renderer: str | None = None,
                      wait_for: int | None = None) -> Page:
@@ -327,7 +328,7 @@ class Crw:
             body["renderer"] = renderer
         if wait_for:
             body["waitFor"] = wait_for
-        r = await self.client.post(f"{self.base}/v1/scrape", json=body, timeout=130)
+        r = await self.client.post(f"{self.base}/v1/scrape", headers=self.headers, json=body, timeout=130)
         try:
             d = r.json()
         except ValueError:
@@ -369,7 +370,7 @@ class Crw:
         has `url` (where the crawl asked), `landed` (where it ended, after redirects) and
         `markdown`. Cancelling the caller cancels crw's job too."""
         import asyncio
-        r = await self.client.post(f"{self.base}/v1/crawl", json={
+        r = await self.client.post(f"{self.base}/v1/crawl", headers=self.headers, json={
             "url": url, "limit": limit, "maxDepth": depth,
             "scrapeOptions": {"formats": ["markdown"]}}, timeout=30)
         r.raise_for_status()
@@ -381,7 +382,7 @@ class Crw:
         status = "timeout"
         try:
             while True:
-                resp = await self.client.get(f"{self.base}/v1/crawl/{job}", timeout=30)
+                resp = await self.client.get(f"{self.base}/v1/crawl/{job}", headers=self.headers, timeout=30)
                 resp.raise_for_status()
                 s = resp.json()
                 if not isinstance(s, dict):
@@ -410,12 +411,12 @@ class Crw:
 
     async def _cancel(self, job: str) -> None:
         try:
-            await self.client.delete(f"{self.base}/v1/crawl/{job}", timeout=10)
+            await self.client.delete(f"{self.base}/v1/crawl/{job}", headers=self.headers, timeout=10)
         except httpx.HTTPError:
             pass
 
     async def map(self, url: str, limit: int = 200, timeout: float = 60) -> list[str]:
-        r = await self.client.post(f"{self.base}/v1/map", json={"url": url, "limit": limit}, timeout=timeout)
+        r = await self.client.post(f"{self.base}/v1/map", headers=self.headers, json={"url": url, "limit": limit}, timeout=timeout)
         r.raise_for_status()
         d = r.json()
         links = d.get("links") or (d.get("data") or {}).get("links") or []
@@ -436,14 +437,15 @@ def _int(value) -> int:
 
 
 class Trawl:
-    def __init__(self, base: str, client: httpx.AsyncClient):
+    def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
         self.base, self.client = base.rstrip("/"), client
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     async def scrape(self, url: str, proxy: str | None = None) -> Page:
         body: dict = {"url": url, "maxTimeout": 75000}
         if proxy:
             body["proxy"] = proxy
-        r = await self.client.post(f"{self.base}/scrape", json=body, timeout=100)
+        r = await self.client.post(f"{self.base}/scrape", headers=self.headers, json=body, timeout=100)
         try:
             d = r.json()
         except ValueError:

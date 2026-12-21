@@ -413,6 +413,8 @@ ocr_lang = "eng"               # tesseract languages installed in the image
 name = "vpn-a"                 # tried first: tools inside a VPN sidecar's namespace
 crw = "http://lane-a:3000"
 trawl = "http://lane-a:8191"
+# crw_key_file = "/run/secrets/crw"       # matches the server's [auth] api_keys
+# trawl_key_file = "/run/secrets/trawl"   # when a bearer-auth gateway protects trawl
 
 [[lanes]]
 name = "mullvad-se"            # a Molebridge proxy-only exit

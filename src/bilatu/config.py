@@ -38,6 +38,8 @@ class Lane:
     # Whether this lane's crw has a full browser (Config.render_renderer) to retry a page that came
     # back as an unrendered app shell, a cookie banner or CSS. Off for a crw with HTTP tiers only.
     render: bool = True
+    crw_key_file: str | None = None
+    trawl_key_file: str | None = None
 
     def __post_init__(self):
         if not self.crw and not self.trawl:
@@ -52,6 +54,15 @@ class Lane:
                 raise ValueError(f"bilatu: lane {self.name!r}: put the proxy's password in proxy_password_file, not the URL")
         if self.location and not re.fullmatch(r"[a-z0-9_-]{1,63}", self.location):
             raise ValueError(f"bilatu: lane {self.name!r}: location is 1-63 of a-z, 0-9, _ and -")
+
+    def backend_key(self, tool: str) -> str | None:
+        path = self.crw_key_file if tool == "crw" else self.trawl_key_file
+        if path is None:
+            return None
+        value = read_secret(path, f"{tool}_key_file")
+        if not value.isascii() or not value.isprintable() or " " in value:
+            raise ValueError(f"bilatu: invalid {tool} bearer key")
+        return value
 
     def trawl_proxy(self, site: str = "") -> str | None:
         """The proxy URL trawl is handed for one request to `site`, credentials included.
@@ -225,7 +236,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     # now; a missing one (not mounted yet) fails each use until it appears, never open.
     secrets = [("camofox_key_file", config.camofox_key_file)] + [
         (f"lane {lane.name!r} {name}", getattr(lane, name))
-        for lane in lanes for name in ("proxy_password_file", "trawl_proxy_file")]
+        for lane in lanes for name in ("proxy_password_file", "trawl_proxy_file", "crw_key_file", "trawl_key_file")]
     for what, secret in secrets:
         if secret and Path(secret).exists():
             read_secret(secret, what)

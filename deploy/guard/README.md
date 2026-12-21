@@ -44,3 +44,14 @@ reads, authentication and exit selection in staging before adopting it. For
 other deployments enforce equivalent restrictions at every actual network
 exit, including external proxies. Application-level DNS checks alone cannot
 enforce the destination opened by a separate process.
+
+## Reader authentication
+
+For each lane, set `crw_key_file` to a mounted file holding one key accepted by
+[crw's server authentication](https://github.com/fastcrw/crw/blob/v0.52.0/crates/crw-server/src/main.rs#L251-L256).
+Configure the server separately with its matching `[auth].api_keys`. For a
+bearer-authenticated gateway in front of trawl, point the lane at that gateway
+and set `trawl_key_file`. The stock trawl dashboard token does not configure
+a scrape gateway. Keep the raw service private. Bilatu sends each bearer header
+only on that backend's requests, including crw map, crawl status and cancellation.
+The overlay does not generate credentials or enable gateway authentication.

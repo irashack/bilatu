@@ -67,6 +67,11 @@ def wizard(path):
                     lane["crw"] = _endpoint(crw)
                 if trawl := ask("trawl URL (optional)"):
                     lane["trawl"] = _endpoint(trawl)
+            for tool in ("crw", "trawl"):
+                if tool in lane and yes(f"Does {tool} require bearer authentication?"):
+                    lane[tool + "_key_file"] = ask("Bearer key file")
+                    if not lane[tool + "_key_file"]:
+                        raise ValueError("missing key path")
             output.extend(["", "[[lanes]]", *lines(lane)])
             if not yes("Add another lane?"):
                 break
@@ -92,6 +97,8 @@ async def doctor(path):
         cfg.camofox_key()
         endpoints = [("Degoog", cfg.degoog), ("SearXNG", cfg.searxng), ("Camofox", cfg.camofox)]
         for n, lane in enumerate(cfg.lanes, 1):
+            lane.backend_key("crw")
+            lane.backend_key("trawl")
             endpoints.extend([(f"Lane {n} crw", lane.crw), (f"Lane {n} trawl", lane.trawl)])
             if proxy := lane.trawl_proxy():
                 parts = urlsplit(proxy)
