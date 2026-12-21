@@ -67,24 +67,27 @@ class State:
     async def search(self, query: str, limit: int, kind: str = "web", timing: dict | None = None,
                      fresh: bool = False, *, date_from: str | None = None, date_to: str | None = None,
                      include_undated: bool = False, prefer_domains: list[str] | None = None,
-                     prefer_official: bool = False, merge: bool | None = None) -> list[dict]:
+                     prefer_official: bool = False, merge: bool | None = None,
+                     research_sources: int = 0) -> list[dict]:
         """Search results, cached for search_cache_ttl. `timing` records backend and reranker
-        milliseconds (or `cache`)."""
+        milliseconds (or `cache`). A positive `research_sources` enables a bounded merge that
+        leaves time to read the resulting pages."""
         import time
         from .rerank import rerank
 
         timing = {} if timing is None else timing
         limit = max(1, min(limit, 30))
         options = SearchOptions.parse(date_from, date_to, include_undated, prefer_domains, prefer_official)
-        merge = self.cfg.search_strategy == "merge" if merge is None else merge
-        key = ("search", query, limit, kind, merge, options)
+        merge = research_sources > 0 or (self.cfg.search_strategy == "merge" if merge is None else merge)
+        key = ("search", query, limit, kind, merge, options, research_sources)
         if not fresh and (hit := self.search_cache.get(key)) is not None:
             timing["cache"] = 1
             return copy.deepcopy(hit)   # a caller that sorts or edits its rows must not edit the cache
         want = max(limit, self.cfg.rerank_candidates) if self.reranker else limit
         t0 = time.monotonic()
         deadline = t0 + self.cfg.search_deadline
-        rows = await self.search_backends(query, kind, fresh, deadline=deadline, merge=merge, options=options)
+        rows = await self.search_backends(query, kind, fresh, deadline=deadline, merge=merge,
+                                          options=options, research_sources=research_sources)
         rows = options.rank(rows)[:want]
         t1 = time.monotonic()
         if t1 < deadline:
@@ -109,7 +112,7 @@ class State:
         return None
 
     async def search_backends(self, query: str, kind: str, fresh: bool, *, deadline: float,
-                              merge: bool, options: SearchOptions) -> list[dict]:
+                              merge: bool, options: SearchOptions, research_sources: int = 0) -> list[dict]:
         """Use the first eligible backend, or query configured backends concurrently and fuse."""
         import time
 
@@ -121,34 +124,85 @@ class State:
         if not backends:
             raise RuntimeError("search is not configured (degoog, searxng or lane_search)")
 
-        async def answer(name, backend, budget):
+        def report_answer(name, result):
+            self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result=result.split(" ", 1)[0])
+
+        async def answer(name, backend, budget, *, research=False):
             try:
                 if budget <= 0:
                     raise asyncio.TimeoutError
                 if name == "lanes":
                     # LaneSearch gives each engine this budget and keeps completed engine results.
                     rows = await backend.search(query, kind, fresh=fresh, budget=budget)
+                elif research:
+                    # The research coordinator enforces the deadline without waiting for cleanup.
+                    rows = await backend.search(query, kind)
                 else:
                     rows = await asyncio.wait_for(backend.search(query, kind), budget)
             except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, OSError,
                     RuntimeError, asyncio.TimeoutError) as exc:
                 log.warning("%s search failed: %s", name, type(exc).__name__)
-                self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result="failed")
-                return [], f"failed ({type(exc).__name__})"
-            result = "results" if rows else "empty"
-            self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result=result)
+                rows, result = [], f"failed ({type(exc).__name__})"
+            else:
+                result = "results" if rows else "empty"
+            if not research:
+                report_answer(name, result)
             return rows, result
+
+        def merged_rows(results):
+            lists = [rows[:MERGE_CANDIDATES_PER_BACKEND] for rows, _ in results]
+            return options.filter_rows(combine_results(lists, rank_fusion=True))
+
+        async def research_answers(budget):
+            from .research import cancel_pending
+
+            tasks = [asyncio.create_task(answer(name, backend, budget, research=True))
+                     for name, backend in backends]
+            pending = set(tasks)
+            # Even a single eligible URL is worth reading. Do not let a
+            # nonresponsive engine use the entire research budget.
+            halfway = time.monotonic() + min(self.cfg.research_deadline, self.cfg.fetch_deadline) / 2
+            cutoff = None
+
+            try:
+                while pending:
+                    expires = deadline if cutoff is None else min(deadline, cutoff)
+                    done, pending = await asyncio.wait(pending, timeout=max(0.0, expires - time.monotonic()),
+                                                       return_when=asyncio.FIRST_COMPLETED)
+                    if not done or not pending:
+                        break
+                    completed = [task.result() for task in tasks if task.done()]
+                    count = len(merged_rows(completed))
+                    if not count:
+                        # A later backend can supply conflicting publication dates.
+                        cutoff = None
+                    elif count < research_sources:
+                        cutoff = halfway
+                    else:
+                        grace = time.monotonic() + self.cfg.research_search_grace
+                        cutoff = min(cutoff, grace) if cutoff is not None else grace
+                results = []
+                expired = "cutoff" if cutoff is not None and cutoff < deadline else "failed (TimeoutError)"
+                for (name, _), task in zip(backends, tasks):
+                    rows, result = task.result() if task.done() else ([], expired)
+                    report_answer(name, result)
+                    results.append((rows, result))
+                return results
+            finally:
+                # A cancelled backend can be closing a tab. Let the caller proceed while it cleans up.
+                cancel_pending(tasks)
 
         first_result = None
         outcomes: list[tuple[str, str]] = []
         if merge:
             budget = deadline - time.monotonic()
-            results = await asyncio.gather(*(answer(name, backend, budget) for name, backend in backends))
-            first_result = next((i for i, (rows, _) in enumerate(results) if rows), None)
-            if first_result is not None:
+            if research_sources > 0:
+                results = await research_answers(budget)
+            else:
+                results = await asyncio.gather(*(answer(name, backend, budget) for name, backend in backends))
+            if any(rows for rows, _ in results):
                 self._search_outcome("merged")
-                lists = [rows[:MERGE_CANDIDATES_PER_BACKEND] for rows, _ in results]
-                return options.filter_rows(combine_results(lists, rank_fusion=True))
+                return merged_rows(results)
             outcomes = [(name, result) for (name, _), (_, result) in zip(backends, results)]
         else:
             for i, (name, backend) in enumerate(backends):

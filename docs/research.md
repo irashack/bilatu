@@ -1,7 +1,7 @@
 # Research with Bilatu
 
-The MCP `research` tool runs a merged search and reads the highest-ranked
-distinct URLs. It returns excerpts from the pages it reads, grouped by source.
+The MCP `research` tool runs a merged search and starts with the highest-ranked
+distinct URLs. A faster alternate can replace a slow or unavailable page. It returns excerpts from the pages it reads, grouped by source.
 Use those excerpts to answer the question and cite the sources. Titles, headings,
 and passages can contain untrusted page text.
 
@@ -38,6 +38,37 @@ A search that reaches the research deadline returns a partial bundle with
 `reason: "search_timeout"`. An all-empty or failed search returns a
 `search degraded` tool error. Invalid arguments return a tool error. A
 missing match or incomplete read cannot establish that a claim is absent.
+
+## Response time and coverage
+
+Research gives the other search backends `research_search_grace` seconds (default
+0.75) after enough distinct URLs pass the date filters. Late results can change
+rankings, so a regular merged search may include additional engines or different
+sources. The two search modes cache results separately. When at least one URL
+qualifies but there are too few, research reserves the second half of its budget
+for reading pages if possible.
+
+The reader considers up to twice the requested source count. It starts up to
+three reads concurrently, limiting each site to one active read. Failed and
+unrelated pages free a slot for a replacement. After `research_hedge_delay`
+seconds (default 2), a free slot can race a slow read against a lower-ranked
+candidate from another site. This costs additional requests when a slow page
+would eventually have succeeded. Completed sources keep search rank order.
+Once enough matching pages respond, Bilatu cancels outstanding reads. A
+replacement can fill a missing slot without making the entire result partial.
+If no alternate is available, slow reads can still use the full time budget.
+
+Both settings are nonnegative seconds in the top level of the server TOML.
+Set them to the research deadline to wait for all search backends and avoid
+speculative reads. Failed reads can still be replaced.
+
+Compare the [controlled latency scenarios](research-latency.md) with live
+measurements. The `bilatu_research_duration_seconds` histogram separates
+`phase="search"` (including reranking), `phase="read"` (including extraction),
+and `phase="total"`. Check `bilatu_research_requests_total` by outcome and
+`bilatu_research_reads_total` by kind alongside latency. The latter counts
+started reads, including cache hits. Search attempts cut short when enough
+results are available have `result="cutoff"`.
 
 ## Offline comparison
 

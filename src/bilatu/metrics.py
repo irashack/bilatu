@@ -8,10 +8,13 @@ import time
 FETCH_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 40, 60, 90, 150)
 
 HELP = {
+    "bilatu_research_duration_seconds": ("histogram", "Research duration by phase: search, read or total."),
+    "bilatu_research_requests_total": ("counter", "Research results by outcome: complete, partial, empty or error."),
+    "bilatu_research_reads_total": ("counter", "Research page reads started by kind: primary, replacement or hedge."),
     "bilatu_searches_total": ("counter", "Searches that reached the backends, by outcome: ok (the first "
                               "backend found results), fallback (a later one did), merged, degraded (none did)."),
     "bilatu_search_backend_answers_total": ("counter", "Search backends' answers, by backend and result "
-                                            "(results, empty, failed)."),
+                                            "(results, empty, failed, cutoff)."),
     "bilatu_search_last_ok_timestamp_seconds": ("gauge", "When a search last found results (Unix time)."),
     "bilatu_search_last_degraded_timestamp_seconds": ("gauge", "When a search last came back degraded (Unix time)."),
     "bilatu_fetch_requests_total": ("counter", "Fetch callers by outcome and reason."),

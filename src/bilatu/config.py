@@ -111,6 +111,8 @@ class Config:
     search_strategy: str = "fallback"
     adaptive_lanes: bool = True
     research_deadline: float = 55.0
+    research_search_grace: float = 0.75
+    research_hedge_delay: float = 2.0
     # Exact hostnames where crw's Markdown omits original table cells or code markup.
     source_html_hosts: tuple[str, ...] = ()
     camofox: str | None = None
@@ -207,6 +209,10 @@ def load(path: str | os.PathLike | None = None) -> Config:
     seconds = data.get("research_deadline", Config.research_deadline)
     if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
         raise ValueError("bilatu: research_deadline must be positive and finite")
+    for name in ("research_search_grace", "research_hedge_delay"):
+        value = data.get(name, getattr(Config, name))
+        if type(value) not in (int, float) or not 0 <= value < float("inf"):
+            raise ValueError(f"bilatu: {name} must be nonnegative and finite")
     if data.get("search_strategy", "fallback") not in ("fallback", "merge"):
         raise ValueError('bilatu: search_strategy is "fallback" or "merge"')
     if not isinstance(data.get("adaptive_lanes", True), bool):

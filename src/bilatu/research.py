@@ -5,7 +5,7 @@ import json
 import httpx
 
 from .excerpt import _tokens, excerpt
-from .guard import TargetRefused
+from .guard import TargetRefused, site_of
 from .search import url_key
 from .views import sections
 
@@ -17,8 +17,6 @@ def _size(value):
 def _passage(page, query, room):
     text = page.markdown or page.raw
     terms = set(_tokens(query))
-    if terms and not any(t in terms for t in _tokens(text)):
-        return None
     # Leave room for JSON escaping. Re-excerpt instead of clipping away the match.
     limit = room
     for _ in range(5):
@@ -27,7 +25,7 @@ def _passage(page, query, room):
         markdown, info = excerpt(text, query, limit)
         if info.get("no_match") or not markdown.strip():
             return None
-        if terms and not terms.intersection(_tokens(markdown)):
+        if terms and not any(t in terms for t in _tokens(markdown)):
             return None
         headings = [s.heading[:120] for s in sections(markdown) if s.heading][:5]
         result = {"markdown": markdown, "headings": headings, "clipped": len(text) > len(markdown)}
@@ -38,6 +36,106 @@ def _passage(page, query, room):
     return {}
 
 
+async def _read(state, row, terms, fresh, deadline):
+    try:
+        async with asyncio.timeout_at(deadline):
+            page = await state.fetcher.fetch(row["url"], fresh=fresh,
+                                            deadline=max(0, deadline - asyncio.get_running_loop().time()))
+            if not page.ok:
+                return None, page.reason or "failed"
+            if terms and not any(t in terms for t in _tokens(page.markdown or page.raw)):
+                return None, "no_match"
+            return page, ""
+    except TargetRefused:
+        return None, "refused"
+    except TimeoutError:
+        return None, "timeout"
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+        return None, "failed"
+
+
+# A canceled browser read can still be closing the tab and session. Keep a strong
+# reference until its cleanup finishes without adding that wait to the answer.
+_closing = set()
+
+
+def _finished(task):
+    _closing.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+def cancel_pending(tasks):
+    """Cancel unused work and observe its eventual result, including cleanup errors."""
+    for task in tasks:
+        if task.done():
+            _finished(task)
+        else:
+            _closing.add(task)
+            task.add_done_callback(_finished)
+            task.cancel()
+
+
+async def _read_ranked(state, rows, terms, sources, fresh, deadline):
+    """Start in rank order. Use at most one spare read and three slots in total."""
+    loop = asyncio.get_running_loop()
+    delay = state.cfg.research_hedge_delay
+    sites = [site_of(row["url"]) for row in rows]
+    waiting = list(range(len(rows)))
+    active = {}
+    ready = {}
+    failed = {}
+    try:
+        while len(ready) < sources and (waiting or active):
+            now = loop.time()
+            if now >= deadline:
+                failed.update((i, "timeout") for i in active)
+                break
+            wake = deadline
+            while waiting and len(active) < 3:
+                occupied = {sites[i] for i in active}
+                # Keep a slot free instead of queuing behind our own in-flight
+                # request. The Fetcher still enforces pacing across all callers.
+                index = next((i for i in waiting if sites[i] not in occupied), None)
+                if index is None:
+                    break
+                extra = len(ready) + len(active) - sources
+                if extra > 0:
+                    break
+                kind = "primary" if index < sources else "replacement"
+                if extra == 0 or index >= sources + len(failed):
+                    # Do not penalize the fast path with redundant work. When
+                    # ranks are queued at one site, another site can race them.
+                    if not active:
+                        break
+                    due = min(start for _, start in active.values()) + delay
+                    if now < due:
+                        wake = min(wake, due)
+                        break
+                    kind = "hedge"
+                waiting.remove(index)
+                state.metrics.inc("bilatu_research_reads_total", kind=kind)
+                task = asyncio.create_task(_read(state, rows[index], terms, fresh, deadline))
+                active[index] = task, now
+            if not active:
+                break
+            done, _ = await asyncio.wait([task for task, _ in active.values()],
+                                         timeout=max(0, wake - loop.time()),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            for i, (task, _) in list(active.items()):
+                if task in done:
+                    del active[i]
+                    page, reason = task.result()
+                    if page:
+                        ready[i] = page
+                    else:
+                        failed[i] = reason
+    finally:
+        cancel_pending(task for task, _ in active.values())
+    return [(rows[i], ready[i]) for i in sorted(ready)[:sources]], [
+        {"url": rows[i]["url"], "reason": failed[i]} for i in sorted(failed)]
+
+
 async def collect(state, query, sources, max_chars, *, fresh=False, **options):
     if not query.strip() or not 1 <= sources <= 8:
         raise ValueError("provide a query and request between 1 and 8 sources")
@@ -45,60 +143,62 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
     if budget < 512:
         raise ValueError("research needs at least 512 characters")
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + min(state.cfg.fetch_deadline, state.cfg.research_deadline)
-    out = {"sources": [], "unavailable": [], "partial": False}
+    start = loop.time()
+    deadline = start + min(state.cfg.fetch_deadline, state.cfg.research_deadline)
+    outcome = "error"
     try:
-        async with asyncio.timeout_at(deadline):
-            rows = await state.search(query, limit=sources * 2, merge=True, fresh=fresh, **options)
-    except TimeoutError:
-        return {**out, "partial": True, "reason": "search_timeout"}
-    seen = set()
-    selected = []
-    for row in rows:
-        key = url_key(row["url"])
-        if key not in seen:
-            seen.add(key)
-            selected.append(row)
-        if len(selected) == sources:
-            break
-
-    slots = asyncio.Semaphore(3)
-
-    async def read(row):
         try:
-            async with asyncio.timeout_at(deadline), slots:
-                page = await state.fetcher.fetch(row["url"], fresh=fresh,
-                                                 deadline=max(0, deadline - loop.time()))
-                return (page, "") if page.ok else (None, page.reason or "failed")
-        except TargetRefused:
-            return None, "refused"
+            async with asyncio.timeout_at(deadline):
+                results = await state.search(query, limit=sources * 2, merge=True, research_sources=sources,
+                                             fresh=fresh, **options)
         except TimeoutError:
-            return None, "timeout"
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError):
-            return None, "failed"
-
-    pages = await asyncio.gather(*(read(row) for row in selected))
-    remaining = sum(page is not None for page, _ in pages)
-    for row, (page, reason) in zip(selected, pages):
-        url = row["url"]
-        if page:
-            item = {"url": url, "title": (page.title or row.get("title") or "")[:160],
-                    "partial": page.partial}
-            if page.landed and page.landed != url:
-                item["landed"] = page.landed
-            # Under very small budgets favor higher-ranked pages over a long
-            # list of omitted items crowding out all the evidence.
-            free = budget - _size(out)
-            room = min(free, max(384, free // remaining)) - _size(item) - 4
-            remaining -= 1
-            passage = _passage(page, query, room) if room > 0 else {}
-            if passage:
-                out["sources"].append({**item, **passage})
-                out["partial"] |= page.partial
+            outcome = "empty"
+            return {"sources": [], "unavailable": [], "partial": True, "reason": "search_timeout"}
+        finally:
+            searched = loop.time()
+            state.metrics.observe("bilatu_research_duration_seconds", searched - start, phase="search")
+        rows = []
+        seen = set()
+        for row in results:
+            try:
+                site_of(row["url"])
+            except ValueError:
                 continue
-            reason = "no_match" if passage is None else "budget"
-        out["partial"] = True
-        failure = {"url": url, "reason": reason}
+            key = url_key(row["url"])
+            if key not in seen:
+                rows.append(row)
+                seen.add(key)
+            if len(rows) == 2 * sources:
+                break
+        pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline)
+        out = _bundle(pages, failures, sources, query, budget)
+        state.metrics.observe("bilatu_research_duration_seconds", loop.time() - searched, phase="read")
+        outcome = "empty" if not out["sources"] else "partial" if out["partial"] else "complete"
+        return out
+    finally:
+        state.metrics.observe("bilatu_research_duration_seconds", loop.time() - start, phase="total")
+        state.metrics.inc("bilatu_research_requests_total", outcome=outcome)
+
+
+def _bundle(pages, failures, sources, query, budget):
+    # Reserve the budget for evidence first. A failed candidate that was
+    # replaced does not make a complete set of requested sources partial.
+    out = {"sources": [], "unavailable": [], "partial": False}
+    for remaining, (row, page) in zip(range(len(pages), 0, -1), pages):
+        url = row["url"]
+        item = {"url": url, "title": (page.title or row.get("title") or "")[:160],
+                "partial": page.partial}
+        if page.landed and page.landed != url:
+            item["landed"] = page.landed
+        free = budget - _size(out)
+        room = min(free, max(384, free // remaining)) - _size(item) - 4
+        passage = _passage(page, query, room) if room > 0 else {}
+        if passage:
+            out["sources"].append({**item, **passage})
+            out["partial"] |= page.partial
+        else:
+            failures.append({"url": url, "reason": "no_match" if passage is None else "budget"})
+    for failure in failures:
         if _size(out) + _size(failure) + 2 <= budget:
             out["unavailable"].append(failure)
     out["partial"] |= len(out["sources"]) < sources

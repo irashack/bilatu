@@ -30,7 +30,10 @@ Bilatu doesn't scrape pages itself. It sits on top of open-source tools that eac
 ## Research and ranking
 
 Use the MCP [research tool](docs/research.md) to search and read several sources in
-one call. It returns passages, headings, URLs and per-source failures. The
+one call. It returns passages, headings, URLs and per-source failures.
+Research can start reading before the slowest engine responds and replace a
+stalled page with a faster candidate. See the [latency comparison](docs/research-latency.md)
+for the effect on source coverage and request counts. The
 [offline benchmark](docs/benchmark.md) compares answer retention and search
 quality with v0.16.4. Ordinary searches still use the first backend with results
 unless you enable [merged search](docs/search.md). Both modes support date
