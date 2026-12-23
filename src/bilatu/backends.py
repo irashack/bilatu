@@ -165,6 +165,7 @@ def not_html(content_type: str, body: str, html: str = "") -> bool:
 # Control characters no text or HTML holds (tab, newline, form feed, return and escape do occur).
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]")
 BINARY_SAMPLE = 65536
+BINARY_MIN = 10  # so one stray NUL in a short text is not a file
 
 
 def binary_body(text: str) -> bool:
@@ -173,7 +174,8 @@ def binary_body(text: str) -> bool:
     head = text[:BINARY_SAMPLE]
     if head.lstrip()[:5] == "%PDF-":
         return True
-    return len(CONTROL.findall(head)) * 100 > len(head)
+    controls = len(CONTROL.findall(head))
+    return controls >= BINARY_MIN and controls * 100 > len(head)
 
 
 def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
@@ -490,7 +492,10 @@ class Trawl:
         error = _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}")) if failed else ""
         via = f"trawl/tier{d.get('tier', '?')}"
         if not error and binary_body(html):
-            return Page(url, status=status, via=via, landed=str(d.get("url") or ""), reason=FAILED,
+            landed = str(d.get("url") or "")
+            if status in BLOCK_STATUS:  # still the site refusing, whatever its body holds
+                return Page(url, status=status, via=via, landed=landed, blocked=True, error=f"blocked ({status})")
+            return Page(url, status=status, via=via, landed=landed, reason=FAILED,
                         error="the site sent a file, not a page (binary content trawl cannot read)")
         title = html_title(html)
         page = Page(url, status=status, title=title, raw=html, via=via, error=error[:300],

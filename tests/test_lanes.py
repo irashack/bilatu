@@ -242,6 +242,37 @@ async def test_a_file_from_trawl_is_a_failed_step_and_is_never_converted(tmp_pat
     "", "plain words\r\n\twith tabs\f and \x1b[1mcolor\x1b[0m", '{"a": [1, 2]}',
     "<html><body><p>" + "\ufffd" * 500 + " a page in another charset</p></body></html>",
     "<html><body>about the %PDF- header</body></html>",
+    "status: ok\x00", "a\x00b\x01c\x02",
+    "<html><body><p>" + "An ordinary page with a few odd characters. \x00\x02\x1f" * 3 + "word " * 400 + "</p></body></html>",
 ])
 def test_text_and_pages_are_not_binary(text):
     assert not binary_body(text)
+
+
+@pytest.mark.parametrize("text, charset", [
+    ("Быстрая коричневая лиса прыгает через ленивую собаку. ", "windows-1251"),
+    ("Быстрая коричневая лиса прыгает через ленивую собаку. ", "koi8-r"),
+    ("いろはにほへと、日本語のページです。", "shift_jis"),
+    ("いろはにほへと、日本語のページです。", "euc_jp"),
+    ("いろはにほへと、日本語のページです。", "iso2022_jp"),
+    ("这是一个普通的中文网页。", "gb18030"),
+    ("這是一個普通的中文網頁。", "big5"),
+    ("이것은 평범한 한국어 페이지입니다. ", "euc_kr"),
+    ("هذه صفحة عربية عادية. ", "windows-1256"),
+    ("זהו דף רגיל בעברית. ", "windows-1255"),
+    ("นี่คือหน้าเว็บภาษาไทยธรรมดา ", "tis-620"),
+    ("Žluťoučký kůň úpěl ďábelské ódy. ", "windows-1250"),
+])
+def test_a_page_in_any_language_is_not_binary_even_decoded_wrongly(text, charset):
+    page = f"<html><body><p>{text * 50}</p></body></html>"
+    assert not binary_body(page)
+    for wrong in ("utf-8", "latin-1", "cp1252"):
+        assert not binary_body(page.encode(charset).decode(wrong, "replace"))
+
+
+async def test_a_refusal_with_a_binary_body_is_still_a_refusal():
+    body = BINARY["mp3"].decode("latin-1")
+    routes = {("trawl", "/scrape"): lambda r: httpx.Response(200, json={"html": body, "statusCode": 403, "tier": 1})}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Trawl("http://trawl", c).scrape("https://example.com/")
+    assert page.blocked and page.error == "blocked (403)" and not page.raw
