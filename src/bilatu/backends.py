@@ -162,6 +162,22 @@ def not_html(content_type: str, body: str, html: str = "") -> bool:
     return False
 
 
+# Control characters no text or HTML holds (tab, newline, form feed, return and escape do occur).
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]")
+BINARY_SAMPLE = 65536
+BINARY_MIN = 10  # so one stray NUL in a short text is not a file
+
+
+def binary_body(text: str) -> bool:
+    """A file's bytes handed over as text (trawl does this with a PDF or an MP3): nothing readable
+    survives the decoding, and converting megabytes of it takes seconds and hundreds of MB."""
+    head = text[:BINARY_SAMPLE]
+    if head.lstrip()[:5] == "%PDF-":
+        return True
+    controls = len(CONTROL.findall(head))
+    return controls >= BINARY_MIN and controls * 100 > len(head)
+
+
 def judge(status: int, text: str, html: str = "", raw_mode: bool = False,
           min_chars: int = MIN_CONTENT_CHARS, content_type: str = "") -> str:
     """Why a page that reports success holds no content, or "" when it does.
@@ -474,8 +490,15 @@ class Trawl:
         status = (_int(d.get("statusCode")) or _int(d.get("status"))
                   or (r.status_code if not failed or r.status_code in BLOCK_STATUS else 0))
         error = _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}")) if failed else ""
+        via = f"trawl/tier{d.get('tier', '?')}"
+        if not error and binary_body(html):
+            landed = str(d.get("url") or "")
+            if status in BLOCK_STATUS:  # still the site refusing, whatever its body holds
+                return Page(url, status=status, via=via, landed=landed, blocked=True, error=f"blocked ({status})")
+            return Page(url, status=status, via=via, landed=landed, reason=FAILED,
+                        error="the site sent a file, not a page (binary content trawl cannot read)")
         title = html_title(html)
-        page = Page(url, status=status, title=title, raw=html, via=f"trawl/tier{d.get('tier', '?')}", error=error[:300],
+        page = Page(url, status=status, title=title, raw=html, via=via, error=error[:300],
                     landed=str(d.get("url") or ""))
         target = _int(d.get("statusCode")) or _int(d.get("status"))
         if error and backend_busy(r.status_code, target, error):
