@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import pytest
 
-from bilatu.backends import Trawl, binary_body
+from bilatu.backends import Trawl, binary_body, without_byte_map
 from bilatu.config import Config, Lane, load
 from bilatu.fetcher import Fetcher
 from test_bilatu import cfg, crw_blocked, crw_ok, transport, trawl_ok
@@ -276,3 +276,81 @@ async def test_a_refusal_with_a_binary_body_is_still_a_refusal():
     async with httpx.AsyncClient(transport=transport(routes, [])) as c:
         page = await Trawl("http://trawl", c).scrape("https://example.com/")
     assert page.blocked and page.error == "blocked (403)" and not page.raw
+
+
+def trawl_answer(raw: bytes, kind: str, html: str | None = None, **more) -> bytes:
+    """What trawl 1.13.0 answers on /scrape, in its key order and as compact as it writes it: a file
+    it recognizes has an empty `html`, and every page's bytes come again in `body`, one key a byte."""
+    head = {"url": "https://example.com/report", "html": raw.decode() if html is None else html, "cookies": [],
+            "statusCode": 200, "tier": 1, "timings": [{"tier": 1, "status": "success"}], **more}
+    tail = {"responseHeaders": {"content-type": kind}, "contentType": kind}
+    dump = lambda d: json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()     # noqa: E731
+    body = ",".join(f'"{i}":{b}' for i, b in enumerate(raw)).encode()
+    return dump(head)[:-1] + b',"body":{' + body + b"}," + dump(tail)[1:]
+
+
+async def pieces(data: bytes, size: int):
+    for i in range(0, len(data), size):
+        yield data[i:i + size]
+
+
+@pytest.mark.parametrize("size", [1, 7, 11, 12, 13, 4096, 10**6])
+async def test_trawls_byte_map_is_dropped_however_the_answer_is_split(size):
+    tricky = '<p>"body":{"0":1} is text here, } too</p>'
+    data = trawl_answer(tricky.encode(), "text/html; charset=utf-8")
+    want = {**json.loads(data), "body": {}}
+    assert len(json.loads(data)["body"]) == len(tricky)
+    assert json.loads(await without_byte_map(pieces(data, size), 10**6)) == want
+    empty = trawl_answer(b"", "text/html")
+    assert json.loads(await without_byte_map(pieces(empty, size), 10**6)) == json.loads(empty)
+    assert await without_byte_map(pieces(b"not JSON", size), 10**6) == b"not JSON"
+    assert await without_byte_map(pieces(data, size), 100) is None
+
+
+@pytest.mark.parametrize("kind, raw, html, ok", [
+    ("application/pdf", b"%PDF-1.6 " + bytes(range(256)) * 4096, "", False),
+    ("text/html; charset=utf-8", b"<html><body>" + b"<p>Words of an ordinary page.</p>" * 32768 + b"</body></html>",
+     None, True),
+])
+async def test_a_megabyte_from_trawl_is_read_in_little_memory(kind, raw, html, ok):
+    """v0.17.3 parsed `body` into a dict: about 180 bytes for each byte of the page or file."""
+    import tracemalloc
+    data = trawl_answer(raw, kind, html)
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for i in range(0, len(data), 65536):
+                yield data[i:i + 65536]
+    routes = {("trawl", "/scrape"): lambda r: httpx.Response(200, stream=Answer())}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        tracemalloc.start()
+        try:
+            page = await Trawl("http://trawl", c).scrape("https://example.com/report")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak < 10 * len(raw), f"{peak / len(raw):.0f} bytes a byte"
+    assert page.ok is ok
+    if not ok:
+        assert page.error == "the site sent a file, not a page (application/pdf trawl cannot read)"
+        assert not page.blocked and page.reason == "failed"
+
+
+async def test_an_answer_too_large_to_read_is_a_failed_step(monkeypatch):
+    monkeypatch.setattr("bilatu.backends.TRAWL_ANSWER_MAX", 1 << 20)
+    data = trawl_answer(b"<p>word</p>" * 200_000, "text/html")
+    routes = {("trawl", "/scrape"): lambda r: httpx.Response(200, content=data)}
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Trawl("http://trawl", c).scrape("https://example.com/")
+    assert not page.ok and page.reason == "failed" and "over 1 MiB" in page.error
+
+
+async def test_a_refusal_with_a_file_is_a_refusal_and_an_empty_page_is_not_a_file():
+    answers = {"403": trawl_answer(b"%PDF-1.6", "application/pdf", "", statusCode=403),
+               "empty": trawl_answer(b"", "text/html", "")}
+    for name, data in answers.items():
+        routes = {("trawl", "/scrape"): lambda r, data=data: httpx.Response(200, content=data)}
+        async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+            page = await Trawl("http://trawl", c).scrape("https://example.com/")
+        assert not page.ok and "file" not in page.error, name
+        assert page.blocked is (name == "403")

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import json
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
@@ -153,7 +155,6 @@ def not_html(content_type: str, body: str, html: str = "") -> bool:
         return True
     stripped = body.strip()
     if stripped[:1] in "{[" and stripped[-1:] in "}]":
-        import json
         try:
             json.loads(stripped)
             return True
@@ -465,6 +466,44 @@ def _int(value) -> int:
         return 0
 
 
+# The most of a trawl answer that is kept, its byte map (below) left out.
+TRAWL_ANSWER_MAX = 16 * 1024 * 1024
+# The content types trawl decodes into `html` (its TEXT_CONTENT_MARKERS).
+TEXT_TYPE = re.compile(r"^text/|html|xml|json|javascript|ecmascript|x-www-form-urlencoded")
+BYTE_MAP = b'"body":{"0":'
+
+
+async def without_byte_map(chunks: AsyncIterator[bytes], limit: int) -> bytes | None:
+    """trawl's answer without its `body` field, or None when the rest is over `limit` bytes.
+
+    Beside `html`, trawl sends the page's bytes as an object with one key a byte,
+    {"0":37,"1":80,...}: 14 times the page's size as JSON, and about 180 times as a Python dict (a
+    13 MB PDF took 2.3 GB). Nothing here reads it, so it is dropped as it arrives, never held or
+    parsed. The marker's bare quotes cannot occur inside a JSON string, and the map holds only
+    digits, so its first "}" ends it."""
+    kept, held, skipping = bytearray(), b"", False
+    async for chunk in chunks:
+        data, pos, held = held + chunk, 0, b""
+        while pos < len(data):
+            if skipping:
+                end = data.find(b"}", pos)
+                if end < 0:
+                    break
+                skipping, pos = False, end          # the "}" closes the empty object kept below
+            start = data.find(BYTE_MAP, pos)
+            if start < 0:
+                # The marker may be split over two chunks: hold back what could be its start.
+                cut = max(pos, len(data) - len(BYTE_MAP) + 1)
+                kept += data[pos:cut]
+                held = data[cut:]
+                break
+            kept += data[pos:start] + b'"body":{'
+            skipping, pos = True, start + len(BYTE_MAP)
+        if len(kept) > limit:
+            return None
+    return bytes(kept + held)
+
+
 class Trawl:
     def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
         self.base, self.client = base.rstrip("/"), client
@@ -474,11 +513,16 @@ class Trawl:
         body: dict = {"url": url, "maxTimeout": 75000}
         if proxy:
             body["proxy"] = proxy
-        r = await self.client.post(f"{self.base}/scrape", headers=self.headers, json=body, timeout=100)
+        async with self.client.stream("POST", f"{self.base}/scrape", headers=self.headers, json=body,
+                                      timeout=100) as r:
+            answer = await without_byte_map(r.aiter_bytes(), TRAWL_ANSWER_MAX)
+        if answer is None:
+            return Page(url, reason=FAILED, error=f"the page is over {TRAWL_ANSWER_MAX >> 20} MiB, too large to read")
         try:
-            d = r.json()
+            d = json.loads(answer)
         except ValueError:
             return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
+        del answer
         if not isinstance(d, dict):
             return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
         html = d.get("html") or d.get("content") or ""
@@ -491,12 +535,15 @@ class Trawl:
                   or (r.status_code if not failed or r.status_code in BLOCK_STATUS else 0))
         error = _scrub(str(d.get("error") or d.get("message") or f"trawl answered {r.status_code}")) if failed else ""
         via = f"trawl/tier{d.get('tier', '?')}"
-        if not error and binary_body(html):
+        # trawl gives a file it recognizes no `html`, only its type; one declared as text comes decoded.
+        kind = _text(d.get("contentType")).split(";")[0].strip().lower()
+        file = (not html and not d.get("error") and r.is_success and kind and not TEXT_TYPE.search(kind))
+        if file or (not error and binary_body(html)):
             landed = str(d.get("url") or "")
             if status in BLOCK_STATUS:  # still the site refusing, whatever its body holds
                 return Page(url, status=status, via=via, landed=landed, blocked=True, error=f"blocked ({status})")
             return Page(url, status=status, via=via, landed=landed, reason=FAILED,
-                        error="the site sent a file, not a page (binary content trawl cannot read)")
+                        error=f"the site sent a file, not a page ({kind[:60] if file else 'binary content'} trawl cannot read)")
         title = html_title(html)
         page = Page(url, status=status, title=title, raw=html, via=via, error=error[:300],
                     landed=str(d.get("url") or ""))

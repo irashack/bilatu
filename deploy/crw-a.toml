@@ -19,3 +19,8 @@ include_in_auto = true
 max_concurrency = 2
 requests_per_second = 2.0
 respect_robots_txt = true
+# Parse each PDF in a child process of at most 512 MiB: a large one is refused (pdf_too_large)
+# instead of taking crw's own memory, over 1 GiB for one text-heavy PDF of 13 MB. Under a container memory
+# limit, set sandbox_memory_bytes below it and max_concurrent_parses = 1.
+[document]
+sandbox = true
