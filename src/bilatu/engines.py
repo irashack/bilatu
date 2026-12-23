@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import httpx
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
-from .search import combine_results
+from .search import FROM_RANGE, combine_results
 
 if TYPE_CHECKING:
     from .fetcher import Fetcher
@@ -118,6 +118,10 @@ ENGINES = {
     "yahoo": ("https://search.yahoo.com/search?p={q}", parse_yahoo),
 }
 
+# Engines whose results page takes an exact date range, and how. Their rows are inside the range on
+# the engine's word, which `date_source` says.
+DATE_RANGE = {"duckduckgo": "&df={0}..{1}"}
+
 
 def merge(lists: list[list[dict]]) -> list[dict]:
     """Interleave the engines' results and combine their attribution."""
@@ -131,15 +135,17 @@ class LaneSearch:
     def __init__(self, fetcher: Fetcher, engines: tuple[str, ...] | list[str], timeout: float):
         self.fetcher, self.engines, self.timeout = fetcher, list(engines), timeout
 
-    async def _engine(self, name: str, query: str, fresh: bool = False, budget: float | None = None) -> list[dict]:
+    async def _engine(self, name: str, query: str, fresh: bool = False, budget: float | None = None,
+                      dates: tuple[str, str] | None = None) -> list[dict]:
         template, parse = ENGINES[name]
+        ranged = DATE_RANGE.get(name) if dates else None
+        address = template.format(q=quote_plus(query)) + (ranged.format(*dates) if ranged else "")
         limit = min(self.timeout, budget) if budget else self.timeout
         try:
             # The fetch gets the engine's time as its own deadline, so its ladder spreads that
             # time over the lanes (each step leaves some for the next) instead of being cut off
             # in its first step; the outer wait is a backstop.
-            page = await asyncio.wait_for(self.fetcher.fetch(template.format(q=quote_plus(query)), raw=True,
-                                                             fresh=fresh, deadline=limit), limit + 1)
+            page = await asyncio.wait_for(self.fetcher.fetch(address, raw=True, fresh=fresh, deadline=limit), limit + 1)
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             log.info("lane search %s failed: %s", name, type(exc).__name__)
             return []
@@ -149,16 +155,17 @@ class LaneSearch:
         rows = parse(page.raw or page.markdown)
         if not rows:
             log.info("lane search %s: a results page with no results (%d chars)", name, len(page.raw))
-        return rows
+        return [{**row, "date_source": FROM_RANGE} for row in rows] if ranged else rows
 
     async def search(self, query: str, kind: str = "web", fresh: bool = False,
-                     budget: float | None = None) -> list[dict]:
-        """`fresh`: read the results pages again rather than from the page cache. `budget`: the
-        seconds left of the search's deadline (the engines run in parallel)."""
+                     budget: float | None = None, dates: tuple[str, str] | None = None) -> list[dict]:
+        """`dates`: the first and last day asked for, for the engines that take a range. `fresh`: read
+        the results pages again rather than from the page cache. `budget`: the seconds left
+        of the search's deadline (the engines run in parallel)."""
         if kind != "web" or not self.engines:
             return []
         timeout = self.timeout if budget is None else min(self.timeout, budget)
-        tasks = [asyncio.create_task(self._engine(name, query, fresh, timeout)) for name in self.engines]
+        tasks = [asyncio.create_task(self._engine(name, query, fresh, timeout, dates)) for name in self.engines]
         try:
             done, _ = await asyncio.wait(tasks, timeout=timeout)
             return merge([task.result() for task in tasks if task in done])

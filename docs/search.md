@@ -37,15 +37,28 @@ favor the project's documentation:
 GET /v1/search?q=asyncio+tasks&date_from=2025-01-01&prefer_domains=docs.python.org&include_undated=1
 ```
 
-Use calendar dates in `YYYY-MM-DD` form. Either bound may be omitted. Bilatu
-uses explicit publication fields supplied by a backend. Timestamps with
-offsets are converted to UTC, and timestamps without offsets are interpreted as
-UTC. The normalized day appears as `published_at`. An absent field means the
-publication date is unknown. A `null` value means explicit dates conflicted.
-Retrieval timestamps and dates mentioned in snippets play no part in filtering.
-The lane search currently supplies undated results. Backend coverage therefore
-varies. By default, a date filter excludes unknown or conflicting dates. An
-otherwise successful search can return an empty list after filtering.
+Use calendar dates in `YYYY-MM-DD` form. Either bound may be omitted. With a
+bound, Bilatu asks the engines for that range: Degoog's custom range, DuckDuckGo's
+date filter in the lane search, and the smallest SearXNG window that holds it. Many
+engines ignore a range, so each result is then checked by its own day, which appears
+as `published_at`. The day comes from the first of these that is present:
+
+1. A publication field supplied by a backend. Timestamps with offsets are converted
+   to UTC, and timestamps without offsets are interpreted as UTC. A `null` value
+   means these fields conflicted.
+2. The date an engine prints before a snippet and sets off with an ellipsis or a
+   middle dot, such as `Dec 4, 2026 ...` or `6 days ago ·` (`date_source: "snippet"`).
+3. A full date in the URL's path, such as `/2026/12/14/` (`date_source: "url"`).
+
+A result with none of these is undated. An undated DuckDuckGo result from a page
+limited to the range counts as inside it (`date_source: "engine_range"`), on the
+engine's word. DuckDuckGo may go by the day a page last changed. Other undated and
+conflicting results are left out unless `include_undated` is set. Retrieval
+timestamps and dates in the text of a snippet play no part.
+
+When a date bound leaves fewer results than `limit`, the default strategy adds
+results from the next backend for up to 10 seconds. An otherwise successful search
+can return an empty list after filtering.
 
 Explicit domain matches rank first, then recognized official sources when
 requested, then other results. Preferences remain optional and permit all

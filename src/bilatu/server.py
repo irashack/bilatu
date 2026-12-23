@@ -47,6 +47,10 @@ descriptions come from Bilatu.
 Cite the URLs you used."""
 
 
+# How long a later backend may take to add to a date-filtered answer that already has results.
+DATE_TOP_UP_SECONDS = 10.0
+
+
 class State:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -87,7 +91,7 @@ class State:
         t0 = time.monotonic()
         deadline = t0 + self.cfg.search_deadline
         rows = await self.search_backends(query, kind, fresh, deadline=deadline, merge=merge,
-                                          options=options, research_sources=research_sources)
+                                          options=options, limit=limit, research_sources=research_sources)
         rows = options.rank(rows)[:want]
         t1 = time.monotonic()
         if t1 < deadline:
@@ -112,8 +116,10 @@ class State:
         return None
 
     async def search_backends(self, query: str, kind: str, fresh: bool, *, deadline: float,
-                              merge: bool, options: SearchOptions, research_sources: int = 0) -> list[dict]:
-        """Use the first eligible backend, or query configured backends concurrently and fuse."""
+                              merge: bool, options: SearchOptions, limit: int = 1,
+                              research_sources: int = 0) -> list[dict]:
+        """Use the first eligible backend, or query configured backends concurrently and fuse. With a
+        date bound, later backends add to an answer that has fewer than `limit` eligible results."""
         import time
 
         backends = [(name, b) for name, b in (
@@ -127,18 +133,26 @@ class State:
         def report_answer(name, result):
             self.metrics.inc("bilatu_search_backend_answers_total", backend=name, result=result.split(" ", 1)[0])
 
+        async def ask(name, backend, budget, research, dates):
+            if name == "lanes":
+                # LaneSearch gives each engine this budget and keeps completed engine results.
+                return await backend.search(query, kind, fresh=fresh, budget=budget, dates=dates)
+            if research:
+                # The research coordinator enforces the deadline without waiting for cleanup.
+                return await backend.search(query, kind, dates=dates)
+            return await asyncio.wait_for(backend.search(query, kind, dates=dates), budget)
+
         async def answer(name, backend, budget, *, research=False):
+            began = time.monotonic()
             try:
                 if budget <= 0:
                     raise asyncio.TimeoutError
-                if name == "lanes":
-                    # LaneSearch gives each engine this budget and keeps completed engine results.
-                    rows = await backend.search(query, kind, fresh=fresh, budget=budget)
-                elif research:
-                    # The research coordinator enforces the deadline without waiting for cleanup.
-                    rows = await backend.search(query, kind)
-                else:
-                    rows = await asyncio.wait_for(backend.search(query, kind), budget)
+                rows = await ask(name, backend, budget, research, options.date_range)
+                left = budget - (time.monotonic() - began)
+                if not rows and options.date_filtered and left > 0:
+                    # Nothing in the range, or a range the backend cannot take. Its answer without
+                    # one tells an empty range from a search that is down.
+                    rows = await ask(name, backend, left, research, None)
             except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, OSError,
                     RuntimeError, asyncio.TimeoutError) as exc:
                 log.warning("%s search failed: %s", name, type(exc).__name__)
@@ -193,6 +207,9 @@ class State:
                 cancel_pending(tasks)
 
         first_result = None
+        answered: list[list[dict]] = []
+        eligible: list[dict] = []
+        first_eligible = 0
         outcomes: list[tuple[str, str]] = []
         if merge:
             budget = deadline - time.monotonic()
@@ -209,23 +226,30 @@ class State:
                 left = deadline - time.monotonic()
                 # Leave half the remaining time for the next backend.
                 budget = left if i == len(backends) - 1 else left / 2
+                if eligible:
+                    budget = min(budget, DATE_TOP_UP_SECONDS)
                 rows, result = await answer(name, backend, budget)
                 if rows:
                     if first_result is None:
                         first_result = i
                     if options.date_filtered:
-                        rows = options.filter_rows(combine_results([rows]))
-                    if rows:
+                        answered.append(rows)
+                        rows = options.filter_rows(combine_results(answered))
+                        if len(rows) == len(eligible):
+                            result = "filtered out"
+                    if rows and not eligible:
+                        first_eligible = i
                         if outcomes:
                             log.warning("search: %s answered after %s", name,
                                         ", ".join(f"{n} {r}" for n, r in outcomes))
-                        self._search_outcome("ok" if i == 0 else "fallback")
-                        return rows
-                    result = "filtered out"
+                    eligible = rows
+                    if eligible and (not options.date_filtered or len(eligible) >= limit):
+                        break
                 outcomes.append((name, result))
             if first_result is not None:
-                self._search_outcome("ok" if first_result == 0 else "fallback")
-                return []
+                served = first_eligible if eligible else first_result
+                self._search_outcome("ok" if served == 0 else "fallback")
+                return eligible
         log.warning("search degraded: %s", ", ".join(f"{n} {r}" for n, r in outcomes))
         self._search_outcome("degraded")
         raise SearchDegraded(outcomes)
@@ -344,6 +368,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     @mcp.tool(description="Search the web. Returns up to `limit` results (title, URL, snippet, engines). "
                           "`fresh` skips the cache. Use inclusive YYYY-MM-DD `date_from` or `date_to` "
                           "publication bounds. Set `include_undated` to retain undated results with a bound. "
+                          "`date_source` says what a date rests on when no publication field was sent. "
                           "`prefer_domains` boosts the listed hostnames and their subdomains. "
                           "`prefer_official` boosts recognized official sources. "
                           "Fails with 'search degraded' when every search backend failed or found nothing.")
