@@ -81,7 +81,7 @@ async def test_merge_all_empty_still_degraded():
 
 
 async def test_lane_budget_preserves_a_completed_engine(monkeypatch):
-    async def engine(self, name, query, fresh, budget):
+    async def engine(self, name, query, fresh, budget, dates=None):
         if name == "duckduckgo":
             await asyncio.sleep(10)
         assert fresh

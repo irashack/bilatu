@@ -5,6 +5,7 @@ import asyncio
 import html as html_lib
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 
 import httpx
 
@@ -289,8 +290,13 @@ class Degoog:
     def __init__(self, base: str, client: httpx.AsyncClient):
         self.base, self.client = base.rstrip("/"), client
 
-    async def search(self, query: str, kind: str = "web") -> list[dict]:
-        r = await self.client.get(f"{self.base}/api/search", params={"q": query, "type": kind},
+    async def search(self, query: str, kind: str = "web", dates: tuple[str, str] | None = None) -> list[dict]:
+        """`dates`: the first and last day asked for. Degoog hands them to its engines, and one that
+        has no date filter ignores them, so the rows still need their own dates."""
+        params = {"q": query, "type": kind}
+        if dates:
+            params.update(time="custom", dateFrom=dates[0], dateTo=dates[1])
+        r = await self.client.get(f"{self.base}/api/search", params=params,
                                   headers={"Accept": "application/json"}, timeout=45)
         r.raise_for_status()
         return search_rows(r.json(), "sources")
@@ -305,10 +311,17 @@ class SearXNG:
     def __init__(self, base: str, client: httpx.AsyncClient):
         self.base, self.client = base.rstrip("/"), client
 
-    async def search(self, query: str, kind: str = "web") -> list[dict]:
-        r = await self.client.get(f"{self.base}/search",
-                                  params={"q": query, "format": "json",
-                                          "categories": self.CATEGORIES.get(kind, "general")},
+    @staticmethod
+    def time_range(dates: tuple[str, str]) -> str | None:
+        """The smallest of SearXNG's windows, which all end today, that holds the whole range."""
+        days = (datetime.now(timezone.utc).date() - date.fromisoformat(dates[0])).days
+        return "day" if days < 1 else "month" if days < 28 else "year" if days < 365 else None
+
+    async def search(self, query: str, kind: str = "web", dates: tuple[str, str] | None = None) -> list[dict]:
+        params = {"q": query, "format": "json", "categories": self.CATEGORIES.get(kind, "general")}
+        if dates and (window := self.time_range(dates)):
+            params["time_range"] = window
+        r = await self.client.get(f"{self.base}/search", params=params,
                                   headers={"Accept": "application/json"}, timeout=45)
         r.raise_for_status()
         return search_rows(r.json(), "engines")

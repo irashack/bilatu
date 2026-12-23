@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 _TRACKING = frozenset({
@@ -20,6 +20,18 @@ _OFFICIAL_HOSTS = frozenset({
 _HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 MERGE_CANDIDATES_PER_BACKEND = 100
+# What a row's day rests on when no backend sent a publication field (`date_source`).
+FROM_SNIPPET, FROM_URL, FROM_RANGE = "snippet", "url", "engine_range"
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = (r"(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+          r"sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+# An engine prints the page's date before the snippet and sets it off with an ellipsis or a middle
+# dot. A date followed by anything else is the page's own text and says nothing about publication.
+_SNIPPET_DATE = re.compile(
+    r"\s*(?:" + _MONTH + r"\s+(?P<day>[0-9]{1,2}),?\s+(?P<year>[0-9]{4})|"
+    r"(?P<iso>[0-9]{4}-[0-9]{2}-[0-9]{2})|"
+    r"(?P<ago>[0-9]{1,3})\s+(?P<unit>minute|hour|day)s?\s+ago)\s*(?:\.\.\.|\u2026|\u00b7)", re.I)
+_URL_DATE = re.compile(r"/(20[0-9]{2})/([0-9]{1,2})/([0-9]{1,2})(?:/|$)")
 
 
 def _url_parts(url: str):
@@ -79,10 +91,48 @@ def publication_fields(row: dict) -> dict:
     return {"published_at": days.pop() if len(days) == 1 else None}
 
 
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def _snippet_day(snippet: str) -> date | None:
+    m = _SNIPPET_DATE.match(snippet)
+    if not m:
+        return None
+    try:
+        if m["ago"]:
+            return (datetime.now(timezone.utc) - timedelta(**{m["unit"].lower() + "s": int(m["ago"])})).date()
+        if m["iso"]:
+            return date.fromisoformat(m["iso"])
+        return date(int(m["year"]), _MONTHS.index(m["month"][:3].lower()) + 1, int(m["day"]))
+    except ValueError:
+        return None
+
+
+def _url_day(url: str) -> date | None:
+    try:
+        m = _URL_DATE.search(urlsplit(url).path)
+        return date(*map(int, m.groups())) if m else None
+    except ValueError:
+        return None
+
+
+def inferred_date(row: dict) -> dict:
+    """The day an engine printed before the snippet, or a full date in the URL's path. A day after
+    tomorrow is an event or an archive address, not a publication date."""
+    today = _today()
+    for day, source in ((_snippet_day(row.get("snippet") or ""), FROM_SNIPPET),
+                        (_url_day(row["url"]), FROM_URL)):
+        if day and day <= today + timedelta(days=1):
+            return {"published_at": day.isoformat(), "date_source": source}
+    return {}
+
+
 def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> list[dict]:
     """Interleave results or fuse backend ranks. Count a URL at most once per backend."""
     rows_by_url = {}
     scores = {}
+    inferred = {}
     seen_by_backend = [set() for _ in lists]
     for rank in range(max(map(len, lists), default=0)):
         for rows, seen in zip(lists, seen_by_backend):
@@ -90,6 +140,14 @@ def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> li
                 continue
             row = rows[rank]
             key = url_key(row["url"])
+            found = inferred_date(row)
+            if row.get("date_source") in (FROM_SNIPPET, FROM_URL):
+                # Combined once already (the lane search's rows are): still no publication field.
+                found = {name: row[name] for name in ("published_at", "date_source")}
+                row = {name: value for name, value in row.items() if name not in found}
+            # The duplicate that carries a date need not be the one whose snippet is kept.
+            if key not in inferred or inferred[key].get("date_source") != FROM_SNIPPET:
+                inferred[key] = found or inferred.get(key, {})
             if key not in rows_by_url:
                 rows_by_url[key] = dict(row, url=_clean_url(row["url"]), engines=list(dict.fromkeys(row["engines"])))
             else:
@@ -101,9 +159,17 @@ def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> li
                     kept.setdefault("published_at", row["published_at"])
                     if kept["published_at"] != row["published_at"]:
                         kept["published_at"] = None
+                if "date_source" in row:
+                    kept.setdefault("date_source", row["date_source"])
             if rank_fusion and key not in seen:
                 scores[key] = scores.get(key, 0.0) + 1 / (21 + rank)
                 seen.add(key)
+    for key, row in rows_by_url.items():
+        # A publication field wins, also when two of them conflict (None).
+        if "published_at" in row:
+            row.pop("date_source", None)
+        else:
+            row.update(inferred[key])
     if rank_fusion:
         return [rows_by_url[key] for key in sorted(rows_by_url, key=scores.__getitem__, reverse=True)]
     return list(rows_by_url.values())
@@ -141,13 +207,22 @@ class SearchOptions:
     def date_filtered(self) -> bool:
         return self.date_from is not None or self.date_to is not None
 
+    @property
+    def date_range(self) -> tuple[str, str] | None:
+        """Both ends of the asked range, for engines that need them."""
+        if not self.date_filtered:
+            return None
+        end = self.date_to or max(_today().isoformat(), self.date_from or "")
+        return self.date_from or min("1990-01-01", end), end
+
     def filter_rows(self, rows: list[dict]) -> list[dict]:
         if not self.date_filtered:
             return rows
         start = self.date_from or date.min.isoformat()
         end = self.date_to or date.max.isoformat()
         return [row for row in rows
-                if (start <= day <= end if (day := row.get("published_at")) else self.include_undated)]
+                if (start <= day <= end if (day := row.get("published_at"))
+                    else self.include_undated or row.get("date_source") == FROM_RANGE)]
 
     def rank(self, rows: list[dict]) -> list[dict]:
         if not (self.prefer_domains or self.prefer_official):
