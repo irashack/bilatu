@@ -7,10 +7,10 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import pytest
 
-from bilatu.backends import Trawl
+from bilatu.backends import Trawl, binary_body
 from bilatu.config import Config, Lane, load
 from bilatu.fetcher import Fetcher
-from test_bilatu import crw_blocked, crw_ok, transport, trawl_ok
+from test_bilatu import cfg, crw_blocked, crw_ok, transport, trawl_ok
 
 
 def test_proxy_url_for_a_molebridge_lane(tmp_path):
@@ -211,3 +211,37 @@ async def test_an_unreadable_answer_fails_the_step_not_the_fetch(tmp_path):
         page = await Fetcher(three_lanes(tmp_path), c).fetch("https://example.org/")
     assert page.ok and page.via.startswith("mullvad/trawl")
     assert page.tried[3] == "nord/trawl: nord/trawl sent an answer bilatu could not read: TypeError"
+
+
+BINARY = {
+    "pdf": b"%PDF-1.7\n1 0 obj\n<< /Length 9 >>\nstream\n" + bytes(range(256)) * 40,
+    "mp3": b"ID3\x04" + b"\0" * 2000 + b"\xff\xfb\x90\x64" + bytes(range(256)) * 40,
+}
+
+
+@pytest.mark.parametrize("kind", BINARY)
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+@pytest.mark.parametrize("raw", [False, True])
+async def test_a_file_from_trawl_is_a_failed_step_and_is_never_converted(tmp_path, monkeypatch, kind, encoding, raw):
+    """trawl decodes a PDF or an MP3 as text; converting it OOM-killed the server."""
+    def never(html):
+        raise AssertionError("a binary body was converted")
+    monkeypatch.setattr("bilatu.fetcher.html_markdown", never)
+    monkeypatch.setattr("bilatu.fetcher.html_text", never)
+    body = BINARY[kind].decode(encoding, "replace")
+    routes = {(h, "/v1/scrape"): crw_blocked for h in ("pia-crw", "nord-crw")}
+    routes.update({(h, "/scrape"): lambda r: httpx.Response(200, json={"html": body, "statusCode": 200, "tier": 1})
+                   for h in ("pia-trawl", "nord-trawl")})
+    async with httpx.AsyncClient(transport=transport(routes, [])) as c:
+        page = await Fetcher(cfg(), c).fetch("https://example.com/report", raw=raw)
+    assert not page.ok and not page.raw and not page.markdown
+    assert any("a file, not a page" in t for t in page.tried)
+
+
+@pytest.mark.parametrize("text", [
+    "", "plain words\r\n\twith tabs\f and \x1b[1mcolor\x1b[0m", '{"a": [1, 2]}',
+    "<html><body><p>" + "\ufffd" * 500 + " a page in another charset</p></body></html>",
+    "<html><body>about the %PDF- header</body></html>",
+])
+def test_text_and_pages_are_not_binary(text):
+    assert not binary_body(text)
