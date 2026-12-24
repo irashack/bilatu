@@ -105,6 +105,15 @@ guard overlay](deploy/guard/README.md) filters destinations at both exits.
   `reason: "pdf_scanned"` and `blocked: false`, so a caller knows the document exists (Firecrawl's
   scrape answers 422). `bilatu ocr-check` checks the image's OCR tools against a bundled scan, and
   `/healthz` says `"ocr": "on"`, `"off"` or `"missing: ..."`.
+- **A fragment of a PDF is never the document.** When crw may not read a PDF (it needs more memory than
+  crw's sandbox allows), only the other lanes' crw are asked, and the answer is `ok: false` with
+  `reason: "pdf_too_large"`. A browser is no help there: its viewer draws only the first pages. When
+  that viewer is all a fetch got, the answer is `reason: "pdf_incomplete"`, naming the PDF's page
+  count. Both have `blocked: false`, neither is cached, and Firecrawl's scrape answers 422. A short
+  PDF whose every page the viewer drew is read, without the viewer's toolbar.
+- **Large pages don't hold up the others.** A page over 200,000 characters is converted to Markdown in
+  a child process with a memory limit (768 MiB), so the server goes on answering; a fetch that is
+  cancelled or out of time stops its child.
 - **Reranking, on your CPU.** With `rerank = true`, a small cross-encoder
   ([ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2),
   Apache-2.0, 23 MB int8 ONNX, baked into the image) reads the top `rerank_candidates` (20) search

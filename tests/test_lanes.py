@@ -226,8 +226,8 @@ async def test_a_file_from_trawl_is_a_failed_step_and_is_never_converted(tmp_pat
     """trawl decodes a PDF or an MP3 as text; converting it OOM-killed the server."""
     def never(html):
         raise AssertionError("a binary body was converted")
-    monkeypatch.setattr("bilatu.fetcher.html_markdown", never)
-    monkeypatch.setattr("bilatu.fetcher.html_text", never)
+    monkeypatch.setattr("bilatu.convert.html_markdown", never)
+    monkeypatch.setattr("bilatu.convert.html_text", never)
     body = BINARY[kind].decode(encoding, "replace")
     routes = {(h, "/v1/scrape"): crw_blocked for h in ("pia-crw", "nord-crw")}
     routes.update({(h, "/scrape"): lambda r: httpx.Response(200, json={"html": body, "statusCode": 200, "tier": 1})

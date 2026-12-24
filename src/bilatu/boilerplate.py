@@ -30,6 +30,7 @@ CONSENT_END = re.compile(
     r"powered by (?:onetrust|cookiebot|didomi|usercentrics)|confirm my choices|allow all|accept all(?: cookies)?|"
     r"reject all|save (?:my )?(?:settings|preferences|choices)|cookies? details|cookie list|clear filters|"
     r"select all vendors|i accept|accept cookies|necessary cookies only", re.I)
+COOKIE_LINE = re.compile(r"we use cookies|this (?:web ?)?site uses cookies", re.I)
 # Words almost every line of a consent panel carries.
 CONSENT_WORD = re.compile(r"cookie|consent|privacy|vendor|partner|preference|tracking|advertis|"
                           r"personal data|opt[- ]out|legitimate interest|leg\.interest|always active", re.I)
@@ -135,7 +136,8 @@ def strip_consent(markdown: str) -> str:
     """Remove consent banners and preference panels (repeatedly: a page can carry a banner and a
     panel apart from each other)."""
     lines = markdown.splitlines()
-    for _ in range(4):
+    # Most pages have no consent opener: then no line needs a closer look.
+    for _ in range(4 if CONSENT_START.search(markdown) else 0):
         span = _consent_span(lines)
         if span is None:
             break
@@ -146,9 +148,10 @@ def strip_consent(markdown: str) -> str:
         lines = lines[:start] + lines[end + 1:]
     out = "\n".join(lines)
     # Single-line cookie notices that sit alone ("We use cookies ... Accept").
-    out = re.sub(r"(?im)^[^\n]{0,80}(?:we use cookies|this (?:web ?)?site uses cookies)[^\n]{0,600}$\n?",
-                 lambda m: "" if len(m.group(0)) < 700 and re.search(
-                     r"\baccept|\bagree|\bconsent|got it|dismiss|reject all|cookie settings|manage preferences", m.group(0), re.I) else m.group(0), out)
+    if COOKIE_LINE.search(out):
+        out = re.sub(r"(?im)^[^\n]{0,80}(?:we use cookies|this (?:web ?)?site uses cookies)[^\n]{0,600}$\n?",
+                     lambda m: "" if len(m.group(0)) < 700 and re.search(
+                         r"\baccept|\bagree|\bconsent|got it|dismiss|reject all|cookie settings|manage preferences", m.group(0), re.I) else m.group(0), out)
     # A fence left holding nothing.
     out = re.sub(r"(?m)^```[^\n]*\n(?:[ \t]*\n)*```[ \t]*$\n?", "", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip() + ("\n" if out.strip() else "")

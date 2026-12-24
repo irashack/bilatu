@@ -1,0 +1,41 @@
+- alert
+- button "Manage pages"
+- button "Find"
+- button "Previous" [disabled]
+- button "Next"
+- spinbutton "Page": "1"
+- text: of ⁨12⁩
+- button "Zoom Out"
+- button "Zoom In"
+- combobox "Zoom":
+  - option "Automatic Zoom" [selected]
+  - option "Actual Size"
+  - option "Page Fit"
+  - option "Page Width"
+  - option "⁨50⁩%"
+  - option "⁨75⁩%"
+  - option "⁨100⁩%"
+  - option "⁨125⁩%"
+  - option "⁨150⁩%"
+  - option "⁨200⁩%"
+  - option "⁨300⁩%"
+  - option "⁨400⁩%"
+- button "Highlight"
+- button "Text"
+- button "Draw"
+- button "Add or edit images"
+- button "Print"
+- button "Save"
+- button "Tools"
+- region "Page ⁨1⁩": Page 1 line 1 holds words about the measured climate record. Page 1 line 2 holds words about the measured climate record. Page 1 line 3 holds words about the measured climate record. Page 1 line 4 holds words about the measured climate record. Page 1 line 5 holds words about the measured climate record. Page 1 line 6 holds words about the measured climate record.
+- region "Page ⁨2⁩": Page 2 line 1 holds words about the measured climate record. Page 2 line 2 holds words about the measured climate record. Page 2 line 3 holds words about the measured climate record. Page 2 line 4 holds words about the measured climate record. Page 2 line 5 holds words about the measured climate record. Page 2 line 6 holds words about the measured climate record.
+- region "Page ⁨3⁩"
+- region "Page ⁨4⁩"
+- region "Page ⁨5⁩"
+- region "Page ⁨6⁩"
+- region "Page ⁨7⁩"
+- region "Page ⁨8⁩"
+- region "Page ⁨9⁩"
+- region "Page ⁨10⁩"
+- region "Page ⁨11⁩"
+- region "Page ⁨12⁩"

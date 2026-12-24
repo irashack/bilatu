@@ -67,6 +67,7 @@ BACKEND_UNAVAILABLE = "backend_unavailable"
 FAILED = "failed"             # a step failed and nothing says whose fault it was
 GONE = "gone"                 # the site answered 404 or 410 with no page worth reading
 GONE_STATUS = (404, 410)
+PDF_TOO_LARGE = "pdf_too_large"   # crw has the PDF, but reading it takes more memory than crw may use
 RETRYABLE = frozenset({BACKEND_BUSY, TIMEOUT, BACKEND_UNAVAILABLE})
 # A backend saying it has no browser or worker free (trawl: "Browser pool saturated, retry shortly").
 BUSY_WORDS = re.compile(r"saturat|pool (?:is )?(?:busy|full|exhausted)|retry shortly|too busy|"
@@ -98,7 +99,8 @@ class Page:
     error: str = ""
     tried: list[str] = field(default_factory=list)
     title: str = ""
-    # Why it failed: "pdf_scanned" (a PDF with no text layer), "needs_render" (an app shell,
+    # Why it failed: "pdf_scanned" (a PDF with no text layer), "pdf_too_large" (a PDF crw may not
+    # read), "pdf_incomplete" (a browser showed its first pages only), "needs_render" (an app shell,
     # banner or CSS that a full browser may render), or one of SITE_BLOCKED, BACKEND_BUSY, TIMEOUT,
     # BACKEND_UNAVAILABLE, FAILED. On one step "" with `blocked` set is the site refusing; the
     # fetch's final answer always carries one (Fetcher.summarize).
@@ -381,6 +383,9 @@ class Crw:
         if re.match(r"\s*pdf_scanned\b", error):
             # The PDF downloaded, but it is page images with no text: not a refusal.
             page.reason = "pdf_scanned"
+            return page
+        if re.match(r"\s*pdf_too_large\b", error):
+            page.reason, page.error = PDF_TOO_LARGE, "the PDF is too large to read"
             return page
         target = _int(meta.get("statusCode")) or _int(meta.get("status_code"))
         if error and backend_busy(r.status_code, target, error):

@@ -19,21 +19,20 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import boilerplate, ocr, reddit, sites, stackexchange, youtube
-from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, GONE, GONE_STATUS, RETRYABLE, SITE_BLOCKED,
-                       TIMEOUT, Camofox, Crw, Page, Trawl, _scrub, html_text, judge, not_html, readable_chars,
-                       snapshot_markdown)
-from .htmlmd import html_markdown
+from . import ocr, pdfview, reddit, sites, stackexchange, youtube
+from .backends import (BACKEND_BUSY, BACKEND_UNAVAILABLE, FAILED, GONE, PDF_TOO_LARGE, RETRYABLE, SITE_BLOCKED,
+                       TIMEOUT, Camofox, Crw, Page, Trawl, _scrub, html_text, snapshot_markdown)
+from .convert import PDF_INCOMPLETE, ConversionFailed, Converter, judged, pdf_fragment
 from .lane_history import LaneHistory
 from .metrics import Metrics
-from .tidy import tidy
 from .config import Config, Lane
 from .guard import Pacer, TargetRefused, TTLCache, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.fetch")
 
-# Failures a full browser may fix: a JavaScript shell, an app shell, a cookie banner or CSS alone.
-RENDER_CLASS = re.compile(r"needs JavaScript|app shell|boilerplate page")
+# A PDF that exists but was not read whole. A browser shows only its first pages, so of the steps left
+# only another lane's crw (its memory limit may be higher) can still read it.
+PDF_UNREAD = (PDF_TOO_LARGE, PDF_INCOMPLETE)
 
 
 @dataclasses.dataclass
@@ -51,6 +50,7 @@ class Fetcher:
         self.client = client
         self.metrics = metrics if metrics is not None else Metrics()
         self.history = LaneHistory()
+        self.converter = Converter()
         self.pacer = Pacer(cfg.per_domain_interval)
         self._inflight: dict[tuple, tuple[asyncio.Future[Page], float]] = {}
         self.cache = TTLCache(cfg.cache_entries, cfg.cache_max_bytes, cfg.cache_max_page_bytes, size=page_bytes)
@@ -214,10 +214,24 @@ class Fetcher:
         tried: list[str] = []
         causes: list[str] = []      # why each failed step failed (step_cause)
         last: Page | None = None
+        unread: Page | None = None  # a PDF_UNREAD answer: it outranks what later steps run into
 
         def out_of_time(what: str) -> Page:
             tried.append(f"{what}: out of time ({limit:g} s for the whole fetch)")
+            if unread is not None:
+                unread.tried = tried
+                return unread
             return fetch_timeout(url, limit, tried)
+
+        def pdf_unread(page: Page, left: list[tuple[Lane, str]]) -> list[tuple[Lane, str]]:
+            """Notes `page`, a PDF_UNREAD answer, and gives the steps of `left` that can still read it."""
+            nonlocal unread
+            if unread is None or page.reason == PDF_TOO_LARGE:
+                unread = page
+            keep = [step for step in left if step[1] == "crw"]
+            if len(keep) < len(left):
+                tried.append("trawl: skipped (a browser shows only a PDF's first pages)")
+            return keep
 
         try:
             turn = await asyncio.wait_for(self.pacer(site), max(0.0, deadline - time.monotonic()))
@@ -255,6 +269,8 @@ class Fetcher:
                 if page.ok:
                     return self._browser_success(page, key, site, tried)
                 causes.append(step_cause(page))
+                if page.reason in PDF_UNREAD:
+                    steps = pdf_unread(page, steps)
             elif first is not None:
                 lane, tool = first
                 if self.cfg.adaptive_lanes and tool != "render":
@@ -302,18 +318,29 @@ class Fetcher:
                     # fail in its own way (trawl reads a proxied empty 404 as a proxy failure)
                     # and hide the site's answer.
                     break
+                if page.reason in PDF_UNREAD:
+                    steps = steps[:i] + pdf_unread(page, steps[i:])
+                    continue
+                if unread is not None:
+                    continue            # a PDF: no browser would show more of it
                 if page.reason == "needs_render" or (mark and tool == "render"):
                     needs_render = True
                     if (tool == "crw" and lane.render and self.cfg.render_renderer and not raw
                             and lane.name not in rendered):
                         rendered.add(lane.name)
                         steps.insert(i, (lane, "render"))
-            if (last is not None and last.reason not in ("pdf_scanned", GONE) and needs_render and not raw and not browsed
+            if (last is not None and last.reason not in ("pdf_scanned", GONE) and unread is None and needs_render
+                    and not raw and not browsed
                     and self.cfg.camofox and self.cfg.render_renderer):
                 page = await self._try_browser(url, tried, deadline)
                 if page.ok:
                     return self._browser_success(page, key, site, tried)
                 causes.append(step_cause(page))
+                if page.reason in PDF_UNREAD:
+                    unread = page
+        if unread is not None and (last is None or last.reason not in ("pdf_scanned", GONE)):
+            unread.tried = tried
+            return unread
         if last is None:
             return Page(url, error="no lane has a tool configured", tried=tried)
         if last.reason == "pdf_scanned":
@@ -619,7 +646,9 @@ class Fetcher:
                     partial=not complete, interrupted=not complete)
         title = re.search(r'(?m)^\s*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
         page.title = title.group(1) if title else ""
-        return self._judged(page, False)
+        if view := pdfview.from_text(snap):
+            return pdf_fragment(page, view)
+        return judged(page, False, self.cfg.min_content_chars)
 
     async def _scanned_pdf(self, url: str, key, tried: list[str], raw: bool) -> Page:
         """A PDF every tool downloaded but that is page images: OCR it, or say why not. Never
@@ -761,12 +790,9 @@ class Fetcher:
                                                                wait_for=self.cfg.render_wait_ms)
             else:
                 page = await Trawl(lane.trawl, self.client, lane.backend_key("trawl")).scrape(url, proxy=lane.trawl_proxy(site))
-            if not raw and page.raw and not page.markdown:
-                page.markdown = html_markdown(page.raw)
-                if tool == "trawl" and (chars := readable_chars(page.markdown)) < 200:
-                    plain = html_text(page.raw)
-                    if readable_chars(plain) > chars:
-                        page.markdown = plain
+            return await self.converter.prepare(page, raw, tool == "trawl", self.cfg.min_content_chars)
+        except ConversionFailed as exc:
+            return Page(url, status=page.status, error=str(exc), reason=FAILED)
         except (httpx.HTTPError, OSError) as exc:
             return Page(url, error=_scrub(f"{lane.name}/{tool} unreachable: {type(exc).__name__}"),
                         reason=TIMEOUT if isinstance(exc, httpx.TimeoutException) else BACKEND_UNAVAILABLE)
@@ -776,35 +802,6 @@ class Fetcher:
             # An answer of an unexpected shape fails this step; the next tool or lane still runs.
             return Page(url, error=f"{lane.name}/{tool} sent an answer bilatu could not read: {type(exc).__name__}",
                         reason=BACKEND_UNAVAILABLE)
-        if not raw and not page.blocked and not page.error:
-            page.markdown = tidy(page.markdown)
-        return self._judged(page, raw)
-
-    def _judged(self, page: Page, raw: bool) -> Page:
-        """A page the backend called a success but that holds no content (empty, a JavaScript
-        shell, a challenge) is a refusal: the next tool or lane is tried and it is not cached."""
-        if (page.status in GONE_STATUS and page.reason in ("", FAILED) and not page.blocked
-                and (page.error or not (page.markdown or page.raw))):
-            # A missing page is the site's answer, not a refusal: no "blocked", no browser.
-            page.blocked, page.reason = False, GONE
-            page.error = f"the site answered {page.status} (the page is gone)"
-            return page
-        if page.blocked or page.error:
-            return page
-        why = judge(page.status, page.raw if raw else page.markdown, html=page.raw,
-                    raw_mode=raw, min_chars=self.cfg.min_content_chars, content_type=page.content_type)
-        if why and page.status in GONE_STATUS and not RENDER_CLASS.search(why):
-            # A short "404 Not Found" page: gone, not a refusal. A 404 that is an app shell (a
-            # single-page app's 404.html) still goes to a browser.
-            page.reason = GONE
-            page.error = f"the site answered {page.status} (the page is gone)"
-        elif why:
-            page.blocked, page.error = True, why
-            if RENDER_CLASS.search(why):
-                page.reason = "needs_render"
-        elif not raw and page.markdown and not not_html(page.content_type, page.markdown, page.raw):
-            page.markdown = boilerplate.strip(page.markdown)
-        return page
 
 
 def html_to_text(html: str) -> str:
@@ -828,7 +825,7 @@ def fetch_timeout(url: str, limit: float, tried: list[str]) -> Page:
 def metric_outcome(page: Page) -> tuple[str, str]:
     if page.ok:
         return "ok", "none"
-    if page.reason in ("pdf_scanned", "needs_render"):
+    if page.reason in ("pdf_scanned", "needs_render", *PDF_UNREAD):
         return "failed", page.reason
     return "failed", step_cause(page)
 

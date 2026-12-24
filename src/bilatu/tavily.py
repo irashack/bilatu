@@ -19,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, judge
+from .convert import off_loop
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
@@ -138,7 +139,7 @@ def chunks(text: str, query: str, count: int, size: int = 500) -> list[str]:
 async def best_chunks(reranker, text: str, query: str, count: int, timeout: float) -> list[str]:
     """Like chunks(), scored by the reranker when it is on (word overlap when it is off or fails)."""
     if reranker is not None:
-        pieces = pieces_of(text)
+        pieces = await off_loop(len(text), pieces_of, text)
         if len(pieces) > count:
             from .rerank import rerank
             rows = [{"i": i, "text": p} for i, p in enumerate(pieces[:64])]
@@ -146,7 +147,7 @@ async def best_chunks(reranker, text: str, query: str, count: int, timeout: floa
             if ranked and "score" in ranked[0]:
                 keep = sorted(ranked[:count], key=lambda r: r["i"])
                 return [r["text"] for r in keep]
-    return chunks(text, query, count)
+    return await off_loop(len(text), chunks, text, query, count)
 
 
 class Tavily:
@@ -185,7 +186,9 @@ class Tavily:
                 why = f"{page.reason}: {why}"
             raise TavilyError(503 if page.reason == BACKEND_BUSY else 502, why)
         markdown = page.markdown or html_text(page.raw)
-        return (_as_text(markdown) if fmt == "text" else markdown), _images(markdown, page.url)
+        def shaped() -> tuple[str, list[str]]:
+            return (_as_text(markdown) if fmt == "text" else markdown), _images(markdown, page.url)
+        return await off_loop(len(markdown), shaped)
 
     @staticmethod
     def _envelope(started: float, **fields) -> dict:
