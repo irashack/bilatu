@@ -4,6 +4,7 @@ import json
 
 import httpx
 
+from .convert import off_loop
 from .excerpt import _tokens, excerpt
 from .guard import TargetRefused, site_of
 from .search import url_key
@@ -43,7 +44,8 @@ async def _read(state, row, terms, fresh, deadline):
                                             deadline=max(0, deadline - asyncio.get_running_loop().time()))
             if not page.ok:
                 return None, page.reason or "failed"
-            if terms and not any(t in terms for t in _tokens(page.markdown or page.raw)):
+            text = page.markdown or page.raw
+            if terms and not await off_loop(len(text), lambda: any(t in terms for t in _tokens(text))):
                 return None, "no_match"
             return page, ""
     except TargetRefused:
@@ -171,7 +173,8 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
             if len(rows) == 2 * sources:
                 break
         pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline)
-        out = _bundle(pages, failures, sources, query, budget)
+        size = sum(len(page.markdown or page.raw) for _, page in pages)
+        out = await off_loop(size, _bundle, pages, failures, sources, query, budget)
         state.metrics.observe("bilatu_research_duration_seconds", loop.time() - searched, phase="read")
         outcome = "empty" if not out["sources"] else "partial" if out["partial"] else "complete"
         return out

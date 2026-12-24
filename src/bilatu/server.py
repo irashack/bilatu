@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse, Response
 from . import __version__
 from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, SearXNG
 from .config import Config
+from .convert import off_loop
 from .engines import LaneSearch, SearchDegraded
 from .metrics import Metrics
 from .search import MERGE_CANDIDATES_PER_BACKEND, SearchOptions, combine_results
@@ -446,7 +447,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                           "(retryable: true) is Bilatu's side, not the site: try again shortly. reason gone: the "
                           "site answered 404 or 410. "
                           "A scanned PDF is read with OCR (`note` says so); when that fails, `reason` "
-                          "is pdf_scanned, not blocked. "
+                          "is pdf_scanned, not blocked. reason pdf_too_large or pdf_incomplete: the PDF exists but only "
+                          "part of it could be read, so none is returned; look for another copy. "
                           "toc=true lists the headings with section ids; section=\"s3\" (or a heading) "
                           "returns that section. must_contain=[up to 8 phrases] checks a claim cheaply: "
                           "each phrase's count, sections and excerpts, and only those unless you also ask "
@@ -464,8 +466,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         if page.note:
             out["note"] = page.note
         if page.ok:
-            out.update(view_fields(page, query, max_chars, toc, section, list(must_contain or []),
-                                   min(30000, cfg.max_chars)))
+            out.update(await off_loop(len(page.markdown or page.raw), view_fields, page, query, max_chars, toc,
+                                      section, list(must_contain or []), min(30000, cfg.max_chars)))
         else:
             out.update(failure_fields(page))
         return out
@@ -635,8 +637,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
             if "query" in params and not query and limit is None:
                 # ?query= alone asked for the excerpt view before: keep its full-budget answer.
                 limit = cfg.max_chars
-            body.update(view_fields(page, query, limit, params.get("toc") in ("1", "true"),
-                                    params.get("section", ""), phrases, 0))
+            body.update(await off_loop(len(page.markdown or page.raw), view_fields, page, query, limit,
+                                       params.get("toc") in ("1", "true"), params.get("section", ""), phrases, 0))
             return JSONResponse(body)
         body.update(failure_fields(page))
         return failure_response(page, body)

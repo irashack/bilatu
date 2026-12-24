@@ -27,7 +27,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .backends import BACKEND_BUSY, GONE, TIMEOUT, Crw, html_title, judge
+from .convert import off_loop
 from .excerpt import excerpt
+from .fetcher import PDF_UNREAD
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
@@ -265,6 +267,8 @@ class Firecrawl:
                     raise FirecrawlError(403, "the site blocked every lane")
                 if page.reason == "pdf_scanned":
                     raise FirecrawlError(422, "a scanned PDF with no text layer, and OCR did not read it")
+                if page.reason in PDF_UNREAD:
+                    raise FirecrawlError(422, page.error)       # Bilatu's own words
                 if page.reason == BACKEND_BUSY:
                     # Bilatu's own browsers are all busy: the site refused nothing.
                     raise FirecrawlError(503, "the fetch backends are busy; retry shortly")
@@ -279,6 +283,7 @@ class Firecrawl:
         markdown = (md_page.markdown or html_markdown(md_page.raw)) if md_page else ""
         raw = raw_page.raw if raw_page else (md_page.raw if md_page else "")
         landed = page.landed or page.url
+        size = len(markdown) + len(raw)
         doc: dict = {}
         if "markdown" in formats or not formats:
             doc["markdown"] = markdown
@@ -287,8 +292,9 @@ class Firecrawl:
         if "rawHtml" in formats:
             doc["rawHtml"] = raw
         if "links" in formats:
-            doc["links"] = links_of(markdown, raw, landed)
-        meta = {"title": (page.title if excerpt_requested else "") or title_of(markdown, raw), "sourceURL": url, "url": landed,
+            doc["links"] = await off_loop(size, links_of, markdown, raw, landed)
+        title = (page.title if excerpt_requested else "") or await off_loop(size, title_of, markdown, raw)
+        meta = {"title": title, "sourceURL": url, "url": landed,
                 "statusCode": page.status or 200}
         if desc := _meta(raw, "description", "og:description") or page.description:
             meta["description"] = desc
@@ -330,8 +336,9 @@ class Firecrawl:
             doc["changeTracking"] = self.snapshots.track(
                 _owner(request), url, doc["markdown"], doc["metadata"]["statusCode"], tracking)
         if requested:
-            doc["markdown"], doc["excerpt"] = excerpt(doc["markdown"], query, min(limit, self.cfg.max_chars),
-                                                      doc["metadata"]["title"])
+            doc["markdown"], doc["excerpt"] = await off_loop(
+                len(doc["markdown"]), excerpt, doc["markdown"], query, min(limit, self.cfg.max_chars),
+                doc["metadata"]["title"])
         out: dict = {"success": True, "data": doc}
         ignored = unsupported + [k for k in ("actions", "jsonOptions", "extract", "location") if body.get(k)]
         if ignored:

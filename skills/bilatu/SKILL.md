@@ -49,6 +49,9 @@ Bilatu's tools come from its MCP server: `search`, `research`, `fetch`, `crawl`,
 - **A scanned PDF** comes back read with OCR, with a `note` saying so: check names and figures
   against another source when they matter. `reason: "pdf_scanned"` (not blocked) means the
   document exists but OCR couldn't read it; `browse_open` shows its pages.
+- **`reason: "pdf_too_large"` or `"pdf_incomplete"`** (not blocked) means the PDF exists but could not be
+  read whole, so you get none of it. Don't retry it: look for an HTML version, a smaller file (one chapter,
+  a summary) or another copy.
 - **Respect the site.** Don't fetch many pages of one site in a burst; Bilatu paces requests per
   site, and a slower answer is better than a ban. Don't use the browser to log in, get past a
   paywall or submit forms on someone's behalf unless the person asked for exactly that.
