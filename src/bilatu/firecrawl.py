@@ -226,10 +226,10 @@ class Firecrawl:
         return body
 
     async def document(self, url: str, formats: list[str], timeout: float, fresh: bool = False,
-                       excerpt_requested: bool = False, gone_ok: bool = False) -> dict:
+                       excerpt_requested: bool = False, tracking: bool = False) -> dict:
         """One page as a Firecrawl document. Raises FirecrawlError or TargetRefused when no lane
-        returned it. `gone_ok`: a page the site answered 404 or 410 for is a document with its
-        statusCode and no content (change tracking reports it removed)."""
+        returned it. Tracking accepts a 404 or 410 to record a removal, but an interrupted
+        read must leave the previous snapshot intact."""
         want_raw = any(f in formats for f in ("html", "rawHtml"))
         want_md = "markdown" in formats or "links" in formats or not formats
         started = time.monotonic()
@@ -242,8 +242,10 @@ class Firecrawl:
                 page = await asyncio.wait_for(self.state.fetcher.fetch(url, raw=raw, fresh=fresh), left)
             except asyncio.TimeoutError:
                 raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
+            if tracking and page.interrupted:
+                raise FirecrawlError(503, "the page read was interrupted; retry shortly")
             if not page.ok and page.reason == GONE:
-                if gone_ok:
+                if tracking:
                     return page
                 raise FirecrawlError(502, f"the site answered {page.status}: the page is gone")
             if not page.ok:
@@ -317,7 +319,7 @@ class Firecrawl:
             formats.append("markdown")
         # A tracked scrape compares the page as it is now, never a cached copy.
         doc = await self.document(url, formats, timeout, fresh=body.get("maxAge") == 0 or tracking is not None,
-                                  excerpt_requested=requested, gone_ok=tracking is not None)
+                                  excerpt_requested=requested, tracking=tracking is not None)
         if tracking is not None:
             doc["changeTracking"] = self.snapshots.track(
                 _owner(request), url, doc["markdown"], doc["metadata"]["statusCode"], tracking)
