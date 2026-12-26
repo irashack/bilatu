@@ -152,7 +152,7 @@ class Tavily:
     async def body_of(self, request: Request) -> dict:
         try:
             body = await request.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise TavilyError(400, "the body must be a JSON object")
         if not isinstance(body, dict):
             raise TavilyError(400, "the body must be a JSON object")

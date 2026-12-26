@@ -1091,7 +1091,12 @@ def token_from(header: str) -> str:
 
 
 class TokenAuth:
-    """Bearer token, or HTTP Basic with the token as the password (feed readers send Basic)."""
+    """Bearer token, or HTTP Basic with the token as the password (feed readers send Basic). Also how
+    long a request may be: its body is read here, up to the limit, before anything looks into it."""
+
+    # Bytes: many times what the largest useful request holds. A client that has not
+    # shown its token in a header yet gets less.
+    MAX_BODY, MAX_BODY_NO_TOKEN = 1024 * 1024, 128 * 1024
 
     # /metrics holds counts and times only, no queries or URLs.
     OPEN = ("/healthz", "/metrics")
@@ -1104,13 +1109,16 @@ class TokenAuth:
         self.app, self.tokens = app, tokens
 
     async def __call__(self, scope, receive, send):
-        if (scope["type"] != "http" or not self.tokens or scope["path"] in self.OPEN
-                or scope["path"] in self.SELF_CHECKED):
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        header = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
-        token = token_from(header)
+        headers = dict(scope.get("headers") or [])
+        token = token_from(headers.get(b"authorization", b"").decode("latin-1"))
         # An empty token never authenticates (_load_tokens refuses one; this holds regardless).
-        if not token or not any(hmac.compare_digest(token.encode(), t.encode()) for t in self.tokens):
+        known = bool(token) and any(hmac.compare_digest(token.encode(), t.encode()) for t in self.tokens)
+        limit = self.MAX_BODY if known or not self.tokens else self.MAX_BODY_NO_TOKEN
+        if not self.tokens or scope["path"] in self.OPEN or scope["path"] in self.SELF_CHECKED:
+            return await self._sized(scope, receive, send, headers, limit)
+        if not known:
             # `success` is for Firecrawl's clients, which read it beside `error`.
             resp = JSONResponse({"success": False, "error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="bilatu"'})
@@ -1119,7 +1127,35 @@ class TokenAuth:
         state["bilatu_client"] = self.tokens[token]
         # Which token, not just its name (names may repeat): what owns a Firecrawl crawl.
         state["bilatu_token_id"] = hashlib.sha256(token.encode()).hexdigest()[:32]
-        return await self.app(scope, receive, send)
+        return await self._sized(scope, receive, send, headers, limit)
+
+    async def _sized(self, scope, receive, send, headers: dict[bytes, bytes], limit: int):
+        """The app with the request's body, or 413 as soon as the body is known to be over the limit."""
+        declared = headers.get(b"content-length", b"").lstrip(b"0")
+        more, over = True, declared.isdigit() and int(declared[:20]) > limit
+        parts, length = [], 0
+        while more and not over:
+            message = await receive()
+            if message["type"] != "http.request":
+                return          # the client is gone
+            part, more = message.get("body", b""), message.get("more_body", False)
+            length += len(part)
+            over = length > limit
+            if not over:
+                parts.append(part)
+        if over:
+            said = f"the request is too large: at most {limit} bytes"
+            shape = {"detail": {"error": said}} if scope["path"] in self.SELF_CHECKED else {"success": False, "error": said}
+            resp = JSONResponse(shape, status_code=413, headers={"Connection": "close"})
+            return await resp(scope, receive, send)
+        whole = {"type": "http.request", "body": b"".join(parts), "more_body": False}
+        parts.clear()
+
+        async def replay():
+            nonlocal whole
+            message, whole = whole, None
+            return message or await receive()
+        return await self.app(scope, replay, send)
 
 
 def asgi_app(cfg: Config):
