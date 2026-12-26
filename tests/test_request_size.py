@@ -1,4 +1,5 @@
 """A request's body is read up to a fixed size, whoever sends it."""
+import asyncio
 import json
 
 import pytest
@@ -61,6 +62,45 @@ async def test_a_server_without_tokens_has_the_limit():
 async def test_a_declared_length_is_enough_to_refuse():
     status, _, taken, _ = await post("/search", chunks=1000, headers=[(b"content-length", b"16384000")])
     assert status == 413 and taken == 0
+
+
+async def test_a_padded_length_is_read_as_a_number():
+    for length, status in ((b"0" * 5000 + b"16384000", 413), (b"0" * 30 + b"2", 200)):
+        assert (await post("/search", b"{}", headers=[(b"content-length", length)]))[0] == status
+
+
+async def test_a_client_that_leaves_while_sending():
+    messages = [{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.disconnect"}]
+    ran = []
+
+    async def app(*_):
+        ran.append(1)
+
+    async def receive():
+        return messages.pop(0)
+    await TokenAuth(app, {TOKEN: "me"})({"type": "http", "path": "/search", "headers": []}, receive, None)
+    assert not ran and not messages
+
+
+async def test_a_streaming_answer_hears_the_client_leave_and_no_sooner():
+    left, heard = asyncio.Event(), []
+    messages = [{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.request", "body": b"}"}]
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await left.wait()
+        return {"type": "http.disconnect"}
+
+    async def app(scope, receive, send):
+        heard.append(await receive())
+        waiting = asyncio.create_task(receive())
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        left.set()
+        heard.append(await waiting)
+    await TokenAuth(app, {TOKEN: "me"})({"type": "http", "path": "/search", "headers": []}, receive, None)
+    assert heard == [{"type": "http.request", "body": b"{}", "more_body": False}, {"type": "http.disconnect"}]
 
 
 async def test_an_unknown_token_is_refused_before_the_body():

@@ -1131,20 +1131,25 @@ class TokenAuth:
 
     async def _sized(self, scope, receive, send, headers: dict[bytes, bytes], limit: int):
         """The app with the request's body, or 413 as soon as the body is known to be over the limit."""
-        declared = headers.get(b"content-length", b"")
-        body, more, over = bytearray(), True, declared.isdigit() and int(declared[:20]) > limit
+        declared = headers.get(b"content-length", b"").lstrip(b"0")
+        more, over = True, declared.isdigit() and int(declared[:20]) > limit
+        parts, length = [], 0
         while more and not over:
             message = await receive()
             if message["type"] != "http.request":
                 return          # the client is gone
-            body += message.get("body", b"")
-            more, over = message.get("more_body", False), len(body) > limit
+            part, more = message.get("body", b""), message.get("more_body", False)
+            length += len(part)
+            over = length > limit
+            if not over:
+                parts.append(part)
         if over:
             said = f"the request is too large: at most {limit} bytes"
             shape = {"detail": {"error": said}} if scope["path"] in self.SELF_CHECKED else {"success": False, "error": said}
             resp = JSONResponse(shape, status_code=413, headers={"Connection": "close"})
             return await resp(scope, receive, send)
-        whole = {"type": "http.request", "body": bytes(body), "more_body": False}
+        whole = {"type": "http.request", "body": b"".join(parts), "more_body": False}
+        parts.clear()
 
         async def replay():
             nonlocal whole
