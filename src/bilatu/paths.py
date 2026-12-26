@@ -28,6 +28,12 @@ class PathFilter:
     def __bool__(self) -> bool:
         return bool(self.include or self.exclude)
 
+    def coverage(self, missing: str = "") -> dict:
+        """Report incomplete filtering alongside any limits on the source data."""
+        if self.exhausted:
+            missing = ". ".join(filter(None, (missing, "the path filter ran out of time")))
+        return {"partial": True, "warning": missing} if missing else {}
+
     def _search(self, pattern, path: str) -> bool:
         if self.left <= 0:
             raise TimeoutError
