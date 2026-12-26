@@ -215,6 +215,21 @@ async def test_find_shows_the_element_with_what_holds_it():
     assert "[0 matching lines]" in await call("browse_snapshot", tab_id="t1", find="nowhere")
 
 
+async def test_read_tab_markdown_windows():
+    text = "- heading \"Guide\" [level=1]\n- paragraph: " + "words about the guide " * 30
+    b = Browser(text)
+    call = b.tools(max_chars=500)
+    await call("browse_open", url=b.url)
+    first = await call("browse_read", tab_id="t1")
+    assert first["next_offset"] == 500
+    second = await call("browse_read", tab_id="t1", offset=first["next_offset"])
+    assert second["offset"] == 500 and "next_offset" not in second
+    full = first["markdown"][:500] + second["markdown"]
+    assert full.count("words about the guide") == 30 and len(full) == second["chars_total"]
+    part = await call("browse_read", tab_id="t1", section="s1", offset=10, max_chars=20)
+    assert part["markdown"] == full[10:30] and part["next_offset"] == 30
+
+
 async def test_read_a_tab_as_markdown():
     text = numbered(MENU + "\n- main:\n" + "\n".join(
         f'  - heading "Part {i}" [level=2]\n  - paragraph: {"Filler about something else. " * 12}' for i in range(20))

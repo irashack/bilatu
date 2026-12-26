@@ -96,10 +96,23 @@ def _pattern(phrase: str) -> re.Pattern:
         words.append(re.escape(core) + (marks + re.escape(word[len(core):]) if core != word else ""))
     body = rf"{marks}\s+{marks}".join(words)
     # A number is a whole one, with its sign ("-30" is not 30, "3-30" is a range).
-    before = r"(?<!\d)(?<!\d[.,])(?<!\s-)(?<!^-)(?<!\(-)" if phrase[0].isdigit() else ""
+    before = r"(?<!\d)(?<!\d[.,])" if phrase[0].isdigit() else ""
     after = (r"(?!\d|[.,]\d)" if phrase[-1].isdigit()
              else r"(?!\d)" if phrase[-1] in ".," and phrase[-2:-1].isdigit() else "")
     return re.compile(before + body + after, re.I)
+
+
+def _negative(text: str, start: int) -> bool:
+    """Ignore Markdown around a minus, keeping ranges such as **3**-30."""
+    i = start - 1
+    while i >= 0 and text[i] in "*_`":
+        i -= 1
+    if i < 0 or text[i] != "-":
+        return False
+    i -= 1
+    while i >= 0 and text[i] in "*_`":
+        i -= 1
+    return i < 0 or not (text[i].isalnum() or text[i] in "%)]}")
 
 
 def _closest(pieces: list[tuple[int, str, set[str]]], phrase: str) -> tuple[int, str] | None:
@@ -133,7 +146,8 @@ def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]
                         "why": f"the phrase is longer than {MAX_PHRASE_CHARS} characters; "
                                "ask for a shorter one"})
             continue
-        hits = list(_pattern(phrase.translate(_PLAIN)).finditer(plain))
+        matches = _pattern(phrase.translate(_PLAIN)).finditer(plain)
+        hits = [m for m in matches if not _negative(plain, m.start())] if phrase[0].isdigit() else list(matches)
         ids = [sid for sid in dict.fromkeys(where(m.start()) for m in hits) if sid]
         excerpts = []
         for m in hits[:EXCERPTS_PER_PHRASE]:
