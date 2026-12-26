@@ -27,6 +27,9 @@ The MCP `search` tool and `GET /v1/search` accept these options.
 | `date_from` | Include results published on or after this date. |
 | `date_to` | Include results published on or before this date. |
 | `include_undated` | Include unknown and conflicting dates when a date bound is set. |
+| `include_domains` | Return only results on these hostnames and their subdomains (up to 20). |
+| `exclude_domains` | Leave out results on these hostnames and their subdomains (up to 20). |
+| `news` | Search news instead of the web (`news=1` in REST). |
 | `prefer_domains` | Boost matching hostnames and their subdomains. Use a list in MCP or repeat the query parameter in REST. |
 | `prefer_official` | Boost recognized official sources, including `.gov` hosts and project or vendor documentation hosts such as `docs.python.org` and `learn.microsoft.com`. |
 
@@ -37,7 +40,8 @@ favor the project's documentation:
 GET /v1/search?q=asyncio+tasks&date_from=2025-01-01&prefer_domains=docs.python.org&include_undated=1
 ```
 
-Use calendar dates in `YYYY-MM-DD` form. Either bound may be omitted. With a
+Use calendar dates in `YYYY-MM-DD` form, or a time before today such as `7d`, `2w`, `3mo` (30 days
+each) or `1y`. Either bound may be omitted. With a
 bound, Bilatu asks the engines for that range: Degoog's custom range, DuckDuckGo's
 date filter in the lane search, and the smallest SearXNG window that holds it. Many
 engines ignore a range, so each result is then checked by its own day, which appears
@@ -67,3 +71,10 @@ in preference order and reranks within each preference group using the time
 left in the search deadline. A source preference is a hostname heuristic.
 Use `prefer_domains` for a project or primary source that Bilatu does not
 recognize.
+
+`include_domains` and `exclude_domains` are filters, checked on every result. Up to four included
+hostnames also go to the engines as `site:` terms, so an engine can look for more pages there. When
+a filter leaves fewer results than `limit`, the default strategy adds results from the next backend,
+as it does for dates. An empty list means the engines answered and nothing matched the filter. Search
+again without it before concluding that the information does not exist. The MCP `research` tool
+takes both options too.

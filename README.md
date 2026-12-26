@@ -271,7 +271,8 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 | `search(query, limit, fresh, …)` | Results with titles, URLs, snippets, engines and available publication dates. See [filters](docs/search.md) |
 | `research(query, sources, max_chars, …)` | Read ranked sources and return cited excerpts within one budget |
 | `fetch(url, fresh, max_chars, query, toc, section, must_contain)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, or a phrase check), or why every lane refused it |
-| `crawl(url, limit, depth)` / `map_site(url)` | Several pages of a site / its links |
+| `crawl(url, limit, depth, query, max_chars, include_paths, exclude_paths)` | Several pages of a site: `pages`, the crawl's `status`, and `partial` when it did not finish. With `query`, only each page's sections that answer it |
+| `map_site(url, limit, search)` | A site's links; `search` keeps those with one of its words in their URL, best match first |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_screenshot`, `browse_close` | A real browser tab: open and act return its `url`, `title` and `next_offset` when the snapshot goes on; close fails when the browser did not close it |
 
 REST (for apps):

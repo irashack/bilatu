@@ -5,6 +5,7 @@ A caller's regular expression runs on the server's event loop, so a backtracking
 takes a timeout, and one request gets MATCH_BUDGET seconds of matching in all. A pattern that runs
 out of time matches nothing, and so does every later path of that request: the filter fails closed.
 """
+import re
 import time
 
 import regex
@@ -46,3 +47,23 @@ class PathFilter:
         except TimeoutError:
             self.exhausted = True
             return False
+
+
+def path_filter(include: list[str] | None, exclude: list[str] | None) -> PathFilter:
+    """The MCP tools' include_paths and exclude_paths. Raises ValueError with the reason."""
+    for name, values in (("include_paths", include or []), ("exclude_paths", exclude or [])):
+        if len(values) > MAX_PATTERNS or any(len(v) > MAX_PATTERN_CHARS for v in values):
+            raise ValueError(f"{name} takes at most {MAX_PATTERNS} patterns of {MAX_PATTERN_CHARS} characters")
+    try:
+        return PathFilter(include or [], exclude or [])
+    except PatternError as exc:
+        raise ValueError(f"a path pattern is not a regular expression: {exc}") from exc
+
+
+def matching_links(links: list[str], search: str) -> list[str]:
+    """The links with a word of `search` in their URL, those with the most words first. A word in
+    every link (the site's own name) tells them apart no better than none, unless it is the only one."""
+    words = set(re.findall(r"\w+", search.lower()))
+    words = {word for word in words if not all(word in link.lower() for link in links)} or words
+    scored = [(sum(word in link.lower() for word in words), link) for link in links]
+    return [link for score, link in sorted(scored, key=lambda pair: -pair[0]) if score]

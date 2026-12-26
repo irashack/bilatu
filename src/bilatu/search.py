@@ -19,7 +19,13 @@ _OFFICIAL_HOSTS = frozenset({
 })
 _HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# A bound counted back from today: 7d, 2w, 3mo, 1y.
+_AGO = re.compile(r"([0-9]{1,3})(d|w|mo|y)")
+_AGO_DAYS = {"d": 1, "w": 7, "mo": 30, "y": 365}
 MERGE_CANDIDATES_PER_BACKEND = 100
+MAX_DOMAINS = 20
+# With more names than this, a `site:` clause is longer than engines accept: only the filter applies.
+SITE_CLAUSE_DOMAINS = 4
 # What a row's day rests on when no backend sent a publication field (`date_source`).
 FROM_SNIPPET, FROM_URL, FROM_RANGE = "snippet", "url", "engine_range"
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -175,12 +181,38 @@ def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> li
     return list(rows_by_url.values())
 
 
+def host_matches(url: str, domains) -> bool:
+    """Whether `url` is on one of `domains` or a subdomain: bare names, `*.name` or URLs."""
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        for domain in domains:
+            domain = domain.lower().strip().removeprefix("*.").rstrip(".")
+            if "//" in domain:
+                domain = urlsplit(domain).hostname or domain
+            if domain and (host == domain or host.endswith("." + domain)):
+                return True
+    except ValueError:
+        pass
+    return False
+
+
+def _hostnames(domains: list[str] | None, field: str) -> tuple[str, ...]:
+    names = tuple(sorted({domain.strip().lower().rstrip(".") for domain in domains or ()}))
+    if any(not _HOSTNAME.fullmatch(name) for name in names):
+        raise ValueError(f"{field} must contain hostnames such as docs.python.org")
+    if len(names) > MAX_DOMAINS:
+        raise ValueError(f"{field} takes at most {MAX_DOMAINS} hostnames")
+    return names
+
+
 def _date_bound(value: str | None, field: str) -> str | None:
     if value is None:
         return None
     if _DATE.fullmatch(value) and (day := _published_day(value)):
         return day
-    raise ValueError(f"{field} must be a valid YYYY-MM-DD date")
+    if m := _AGO.fullmatch(value.strip().lower()):
+        return (_today() - timedelta(days=int(m[1]) * _AGO_DAYS[m[2]])).isoformat()
+    raise ValueError(f"{field} must be a valid YYYY-MM-DD date, or a time ago such as 7d, 2w, 3mo or 1y")
 
 
 @dataclass(frozen=True)
@@ -190,22 +222,36 @@ class SearchOptions:
     include_undated: bool
     prefer_domains: tuple[str, ...]
     prefer_official: bool
+    include_domains: tuple[str, ...] = ()
+    exclude_domains: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, date_from: str | None, date_to: str | None, include_undated: bool,
-              prefer_domains: list[str] | None, prefer_official: bool) -> SearchOptions:
+              prefer_domains: list[str] | None, prefer_official: bool,
+              include_domains: list[str] | None = None,
+              exclude_domains: list[str] | None = None) -> SearchOptions:
         start = _date_bound(date_from, "date_from")
         end = _date_bound(date_to, "date_to")
         if start and end and start > end:
             raise ValueError("date_from must be on or before date_to")
-        domains = tuple(sorted({domain.strip().lower().rstrip(".") for domain in prefer_domains or ()}))
-        if any(not _HOSTNAME.fullmatch(domain) for domain in domains):
-            raise ValueError("prefer_domains must contain hostnames such as docs.python.org")
-        return cls(start, end, include_undated, domains, prefer_official)
+        return cls(start, end, include_undated, _hostnames(prefer_domains, "prefer_domains"), prefer_official,
+                   _hostnames(include_domains, "include_domains"), _hostnames(exclude_domains, "exclude_domains"))
 
     @property
     def date_filtered(self) -> bool:
         return self.date_from is not None or self.date_to is not None
+
+    @property
+    def filtered(self) -> bool:
+        """Whether a backend's results may be left out, so that a later backend should add to them."""
+        return self.date_filtered or bool(self.include_domains or self.exclude_domains)
+
+    def engine_query(self, query: str) -> str:
+        """The query the engines get: limited to `include_domains` with their `site:` operator."""
+        if not 0 < len(self.include_domains) <= SITE_CLAUSE_DOMAINS:
+            return query
+        sites = " OR ".join(f"site:{domain}" for domain in self.include_domains)
+        return f"{query} ({sites})" if len(self.include_domains) > 1 else f"{query} {sites}"
 
     @property
     def date_range(self) -> tuple[str, str] | None:
@@ -216,6 +262,10 @@ class SearchOptions:
         return self.date_from or min("1990-01-01", end), end
 
     def filter_rows(self, rows: list[dict]) -> list[dict]:
+        if self.include_domains:
+            rows = [row for row in rows if host_matches(row["url"], self.include_domains)]
+        if self.exclude_domains:
+            rows = [row for row in rows if not host_matches(row["url"], self.exclude_domains)]
         if not self.date_filtered:
             return rows
         start = self.date_from or date.min.isoformat()
@@ -229,12 +279,12 @@ class SearchOptions:
             return rows
 
         def priority(row: dict) -> int:
+            if host_matches(row["url"], self.prefer_domains):
+                return 2
             try:
                 host = (urlsplit(row["url"]).hostname or "").rstrip(".")
             except ValueError:
                 return 0
-            if any(host == domain or host.endswith("." + domain) for domain in self.prefer_domains):
-                return 2
             if self.prefer_official and (host in _OFFICIAL_HOSTS or host.endswith(".gov")):
                 return 1
             return 0
