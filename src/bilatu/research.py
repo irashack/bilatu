@@ -25,10 +25,12 @@ def _passage(page, query, room):
         if limit < 32:
             break
         markdown, info = excerpt(text, query, limit)
+        # _read already matched searchable terms on the full page. If the match
+        # disappeared during clipping, report a budget miss rather than no_match.
         if info.get("no_match") or not markdown.strip():
-            return None
+            return {} if terms else None
         if terms and not any(t in terms for t in _tokens(markdown)):
-            return None
+            return {}
         headings = [s.heading[:120] for s in sections(markdown) if s.heading][:5]
         result = {"markdown": markdown, "headings": headings, "clipped": len(text) > len(markdown)}
         excess = _size(result) - room
@@ -95,7 +97,7 @@ def _identity(row, page):
     return keys
 
 
-async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lambda url: True):
+async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lambda url: True, *, explicit=False):
     """Start in rank order. Use at most one spare read and three slots in total."""
     loop = asyncio.get_running_loop()
     delay = state.cfg.research_hedge_delay
@@ -111,6 +113,8 @@ async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lam
             now = loop.time()
             if now >= deadline:
                 failed.update((i, "timeout") for i in active)
+                if explicit:  # Every requested URL matters, unlike unused search alternatives.
+                    failed.update((i, "timeout") for i in waiting)
                 break
             wake = deadline
             while waiting and len(active) < 3:
@@ -246,7 +250,8 @@ async def collect(state, query, sources, max_chars, *, fresh=False, urls=None, *
 
         def on_site(url):
             return (not wanted or host_matches(url, wanted)) and not (unwanted and host_matches(url, unwanted))
-        pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline, on_site)
+        pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline, on_site,
+                                             explicit=urls is not None)
         failures += bad
         size = sum(len(page.markdown or page.raw) for _, page in pages)
         out = await off_loop(size, _bundle, pages, failures, sources, query, budget)
