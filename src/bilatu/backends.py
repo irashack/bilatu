@@ -152,12 +152,12 @@ BROWSER_TEXT_VIEW = re.compile(r"<body[^>]*>\s*<pre[^>]*>(.*?)</pre>\s*(?:<div[^
 # ("already a subscriber? log in") are not enough.
 PAYWALL = re.compile(
     r"(?:subscribe|sign in|log in|sign up|register|create (?:a|your) (?:free )?account)(?: now| today)? to "
-    r"(?:continue|keep) reading|"
+    r"(?:(?:continue|keep) reading|read (?:the (?:full|rest)|this (?:article|story|post)))|"
     r"to (?:continue|keep) reading(?: this (?:article|story|post))?, (?:please )?(?:subscribe|sign|log|register|create|become)|"
-    r"(?:subscribe|sign in|log in|register) to read (?:the (?:full|rest)|this (?:article|story|post))|"
     r"this (?:article|story|content|post) is (?:only |exclusively )?(?:available (?:only )?)?"
     r"(?:for|to|reserved for|exclusive to) (?:paid |paying |registered )?(?:subscribers|members)|"
-    r"you(?:'|’)?(?:ve| have) (?:reached|used|read) (?:all )?(?:your|the) (?:\w+ ){0,3}(?:free )?articles?\b|"
+    r"you(?:'|’)?(?:ve| have) (?:(?:reached|hit|used(?: up)?) (?:all )?(?:of )?(?:your|the) (?:\w+ ){0,3}article limit|"
+    r"(?:read|used(?: up)?) (?:all )?(?:of )?your (?:\w+ ){0,3}free (?:\w+ )?(?:articles?|stor(?:y|ies))\b)|"
     r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:this|the full|the rest of this) (?:article|story|post)", re.I)
 # Longer than this, the page is taken as the whole article with an offer under it.
 TEASER_CHARS = 4000
@@ -165,7 +165,8 @@ TEASER_CHARS = 4000
 
 def teaser(markdown: str) -> bool:
     """The start of an article, cut off by a paywall or a sign-up wall."""
-    return bool(PAYWALL.search(markdown)) and readable_chars(markdown) < TEASER_CHARS
+    text = re.sub(r"\]\([^()\s]{0,2000}\)|[*_`\[\]]", "", markdown)     # "[Subscribe](/plans) to continue"
+    return bool(PAYWALL.search(" ".join(text.split()))) and readable_chars(markdown) < TEASER_CHARS
 
 
 def not_html(content_type: str, body: str, html: str = "") -> bool:

@@ -312,6 +312,7 @@ More ways to read less (MCP `fetch` and `GET /v1/fetch`):
 - `offset` reads a long text without headings (a transcript) in windows of `max_chars`: pass the
   `next_offset` each answer gives, until there is none. With `section`, it counts within the section.
 - `include_links` (`include_links=1` in REST) lists the links in the page's text, up to 100, each once.
+  Asked alone, it returns only them.
 
 `partial: true` says that only part of the page was read, and `note` why: a paywall or sign-up wall after
 the first paragraphs, a video without its transcript, a thread without all its comments. `landed` is the

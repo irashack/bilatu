@@ -49,8 +49,9 @@ OWN_TEXT = "the page's own text"
 
 def ordinary(page: Page, raw: bool) -> Page:
     """A video or a thread that its own reader could not read, so this is the page's text only."""
-    missing = ("the video's transcript" if youtube.video_id(page.url)
-               else "some or all of the thread's comments" if reddit.thread_url(page.url) else "")
+    urls = [page.url, page.landed]      # a short link lands on the video or the thread
+    missing = ("the video's transcript" if any(map(youtube.video_id, urls))
+               else "some or all of the thread's comments" if any(map(reddit.thread_url, urls)) else "")
     if missing and not raw:
         page.partial = True
         page.note = "; ".join(filter(None, (page.note, f"{OWN_TEXT}: {missing} could not be read")))

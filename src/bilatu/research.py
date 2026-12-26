@@ -160,7 +160,14 @@ async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lam
                         failed[i] = reason
     finally:
         cancel_pending(task for task, _ in active.values())
-    for i in sorted(spare)[:max(0, sources - len(ready))]:
+    for i in sorted(spare):
+        if len(ready) >= sources:
+            break
+        keys = _identity(rows[i], spare[i])
+        if keys & seen:
+            failed[i] = "duplicate"
+            continue
+        seen |= keys
         ready[i] = spare[i]
         del failed[i]
     return [(rows[i], ready[i]) for i in sorted(ready)[:sources]], [
@@ -204,9 +211,9 @@ async def _search(state, query, sources, fresh, options):
 
 async def collect(state, query, sources, max_chars, *, fresh=False, urls=None, **options):
     """`urls`: read these pages instead of searching for some."""
-    if urls:
-        if len(urls) > 8:
-            raise ValueError("urls takes at most 8 addresses")
+    if urls is not None:
+        if not 1 <= len(urls) <= 8:
+            raise ValueError("urls takes 1 to 8 addresses; leave it out to search")
         if any(options.values()):
             raise ValueError("urls names the pages to read: leave out dates and domain options")
         sources = len(urls)
@@ -221,9 +228,9 @@ async def collect(state, query, sources, max_chars, *, fresh=False, urls=None, *
     outcome = "error"
     try:
         bad = []
-        if urls:
+        if urls is not None:
             rows, bad = _known(urls)
-            sources = max(1, len(rows))
+            sources = len(rows) + len(bad)
             searched = start
         else:
             try:

@@ -84,9 +84,17 @@ def section(markdown: str, wanted: str) -> tuple[str, dict] | None:
 
 
 def _pattern(phrase: str) -> re.Pattern:
-    body = r"[*_`]*\s+[*_`]*".join(map(re.escape, phrase.split()))
-    before = r"(?<!\d)(?<!\d[.,])" if phrase[0].isdigit() else ""
-    after = r"(?!\d|[.,]\d)" if phrase[-1].isdigit() else ""
+    marks = "[*_`]{0,3}"
+    words = []
+    for word in phrase.split():
+        # "is 30." is also in "is **30**."
+        core = word.rstrip(".,;:!?)") or word
+        words.append(re.escape(core) + (marks + re.escape(word[len(core):]) if core != word else ""))
+    body = rf"{marks}\s+{marks}".join(words)
+    # A number is a whole one, with its sign ("-30" is not 30, "3-30" is a range).
+    before = r"(?<!\d)(?<!\d[.,])(?<!\s-)(?<!^-)(?<!\(-)" if phrase[0].isdigit() else ""
+    after = (r"(?!\d|[.,]\d)" if phrase[-1].isdigit()
+             else r"(?!\d)" if phrase[-1] in ".," and phrase[-2:-1].isdigit() else "")
     return re.compile(before + body + after, re.I)
 
 

@@ -559,7 +559,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                           "with their answers by votes. `partial: true` means only part was read (`note` says why, e.g. a "
                           "paywall). A phrase not found comes with the `closest` passage. `offset` reads on through a "
                           "long text: pass the `next_offset` you got. include_links=true lists the links in the "
-                          "page's text. `landed` is the address a redirect led to.")
+                          "page's text (alone, only those). `landed` is the address a redirect led to.")
     async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "",
                     toc: bool = False, section: str = "", must_contain: list[str] | None = None,
                     offset: int | None = None, include_links: bool = False) -> dict:

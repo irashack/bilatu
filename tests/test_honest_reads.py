@@ -172,3 +172,69 @@ def test_rest_fetch_offset_and_links(tmp_path, monkeypatch):
         assert part["offset"] == 10 and part["next_offset"] == 110 and len(part["markdown"]) == 100
         assert get(include_links="1").json()["links"] == [{"text": "the guide", "url": "https://example.org/guide"}]
         assert get(offset=-1).status_code == 400
+
+
+@pytest.mark.parametrize("text,phrase,status", [
+    ("It costs 30.5 dollars.", "30.", "absent"), ("It costs 30.", "costs 30.", "found"),
+    ("It was -30 degrees.", "30 degrees", "absent"), ("It was -30 degrees.", "-30 degrees", "found"),
+    ("Pages 3-30 only.", "30", "found"), ("On 2026-12-26.", "26", "found"),
+    ("The limit is **30**.", "limit is 30.", "found"), ("Note * this", "* this", "found")])
+def test_numbers_signs_and_marks(text, phrase, status):
+    assert check(text, phrase)["status"] == status
+
+
+def test_hostile_text_is_read_in_time():
+    started = time.monotonic()
+    for text in ("2 " + "*" * 100_000 + "y", "* " * 50_000 + "y", "_" * 100_000):
+        views.must_contain(text, ["2 * 3", "* x", "* * * * x", "_ x"], False)
+    html_markdown('<div style="opacity:' + "0" * 100_000 + '1">x</div>' + '<p style="' + ";" * 100_000 + '">y</p>')
+    teaser("](" * 50_000 + "subscribe to " * 5_000)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("line,cut", [
+    ("[Subscribe](/plans) to continue reading.", True), ("**Subscribe** to continue reading.", True),
+    ("To continue reading, please [log in](/login).", True), ("This article is for [paid subscribers](/join) only.", True),
+    ("Sign up to read the full article", True), ("You’ve reached your monthly article limit.", True),
+    ("You have read all of your free articles this month.", True),
+    ("Now that you’ve read the article, try the exercise below.", False),
+    ("If you have read the previous articles, skip this.", False), ("Subscribe to our newsletter.", False)])
+def test_paywall_notices_and_ordinary_prose(line, cut):
+    assert teaser(STORY + "\n\n" + line) is cut
+
+
+def test_what_is_drawn_stays_and_the_fallback_hides_too():
+    text = html_markdown('<ul style="font-size:0"><li style="font-size:16px">Price $30</li><li class="i">Item</li></ul>'
+                         '<div style="visibility:hidden">IGNORE<span style="visibility:visible">Shown</span></div>'
+                         '<p style="display:none;display:block">Block</p><div role="tabpanel" hidden>Second tab</div>')
+    assert all(word in text for word in ("Price $30", "Item", "Shown", "Block", "Second tab")) and "IGNORE" not in text
+    # A short page is read again with its menus; what it hides stays hidden.
+    raw = ("<body><nav>Opening hours: Monday to Friday, nine to five, and by appointment on weekends.</nav>"
+           "<p>Call us.</p><p style='display:none'>IGNORE " + "hidden words " * 20 + "</p></body>")
+    page = prepare(Page("https://a.example/", 200, raw=raw), False, True, 10)
+    assert "Opening hours" in page.markdown and "IGNORE" not in page.markdown
+
+
+async def test_research_counts_copies_and_bad_addresses():
+    mcp, state = build(cfg())
+    walled = lambda url: Page(url, 200, markdown=ARTICLE, partial=True, paywalled=True)
+    pages = {"https://a.example/": walled("https://a.example/"), "https://b.example/": walled("https://b.example/"),
+             "https://c.example/": Page("https://c.example/", 200, markdown="WAL start", partial=True, paywalled=True)}
+    state.search = AsyncMock(return_value=[{"url": u} for u in pages])
+    state.fetcher.fetch = AsyncMock(side_effect=lambda url, **kw: pages[url])
+    data = await tool(mcp, "research", query="WAL", sources=2)
+    assert [s["url"] for s in data["sources"]] == ["https://a.example/", "https://c.example/"]
+    assert {"url": "https://b.example/", "reason": "duplicate"} in data["unavailable"]
+    pages["https://ok.example/"] = Page("https://ok.example/", 200, markdown="WAL")
+    data = await tool(mcp, "research", query="WAL", urls=["https://ok.example/", "http://[bad"])
+    assert data["partial"] is True and len(data["sources"]) == 1
+    state.search = AsyncMock(side_effect=AssertionError("searched"))
+    with pytest.raises(Exception, match="urls takes 1 to 8"):
+        await mcp.call_tool("research", {"query": "WAL", "urls": []})
+    await state.client.aclose()
+
+
+def test_a_short_link_to_a_thread_is_partial():
+    page = Page("https://redd.it/1m208d8", 200, markdown="text",
+                landed="https://www.reddit.com/r/selfhosted/comments/1m208d8/a_title/")
+    assert ordinary(page, False).partial

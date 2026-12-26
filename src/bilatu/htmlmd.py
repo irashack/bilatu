@@ -5,13 +5,13 @@ from html.parser import HTMLParser
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 DROP = set("script style noscript svg template head iframe form button nav header footer aside dialog".split())
+NO_TEXT = set("script style noscript svg template head iframe".split())
 ROLES = set("navigation banner contentinfo complementary dialog search".split())
 NOISE = set(("cookie consent gdpr banner newsletter subscribe related recommended share sharing social "
              "breadcrumb sidebar footer header navbar nav menu promo advert ad ads popup modal").split())
 # Text the page's own markup keeps from its readers, a place to hide instructions for an agent. An
 # opened-on-click panel (ARIA's tabpanel and region) is the page's content.
-UNSEEN = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0*\.?0+\s*(?:!|;|$)|"
-                    r"font-size\s*:\s*0(?:px|em|rem|pt|%)?\s*(?:!|;|$))", re.I)
+_ZERO = re.compile(r"(?:0+(?:\.0*)?|\.0+)(?:px|em|rem|pt|%)?")
 PANELS = {"tabpanel", "region"}
 BLOCK = set("article aside blockquote div dl footer form h1 h2 h3 h4 h5 h6 header main nav ol p pre section table ul".split())
 
@@ -26,11 +26,33 @@ class Node:
     attrs: dict = field(default_factory=dict)
     children: list = field(default_factory=list)
     visible: bool = True
+    mute: bool = False      # its own text is not drawn; what it holds may be
+
+
+def _style(attrs) -> dict[str, str]:
+    """An element's inline style; of two declarations the last holds, as in a browser."""
+    out = {}
+    for part in (attrs.get("style") or "").split(";"):
+        name, _, value = part.partition(":")
+        out[name.strip().lower()] = value.replace("!important", "").strip().lower()
+    return out
+
+
+def _muted(parent: bool, attrs, style: dict[str, str]) -> bool:
+    """Whether text right inside is not drawn. Both of these pass down until something sets them again,
+    which a class may do as well."""
+    size, seen = style.get("font-size"), style.get("visibility")
+    if size and _ZERO.fullmatch(size) or seen in ("hidden", "collapse"):
+        return True
+    return parent and not (size or seen or attrs.get("class") or attrs.get("id"))
 
 
 class Tree(HTMLParser):
-    def __init__(self):
+    """`everything`: also menus, footers and the like; still nothing hidden."""
+
+    def __init__(self, everything: bool = False):
         super().__init__()
+        self.everything = everything
         self.root = Node("")
         self.stack = [self.root]
         self.candidates = []
@@ -58,12 +80,15 @@ class Tree(HTMLParser):
         node = Node(tag, attrs)
         role = (attrs.get("role") or "").lower()
         names = (attrs.get("id") or "") + " " + (attrs.get("class") or "")
-        dropped = (tag in DROP or role in ROLES or "hidden" in attrs
+        dropped = (tag in NO_TEXT or ("hidden" in attrs and role not in PANELS)
                    or (attrs.get("aria-hidden") or "").lower() == "true"
-                   or NOISE.intersection(re.split(r"[\W_]+", names.lower())))
+                   or not self.everything and (tag in DROP or role in ROLES
+                                               or NOISE.intersection(re.split(r"[\W_]+", names.lower()))))
         # Some sites hide the whole page until their script has run: never drop it for that.
-        dropped = dropped or (tag not in {"html", "body", "main", "article"} and role not in PANELS | {"main"}
-                              and bool(UNSEEN.search(attrs.get("style") or "")))
+        style = _style(attrs)
+        if tag not in {"html", "body", "main", "article"} and role not in PANELS | {"main"}:
+            dropped = dropped or style.get("display") == "none" or bool(_ZERO.fullmatch(style.get("opacity") or "1"))
+            node.mute = _muted(self.stack[-1].mute, attrs, style)
         node.visible = self.stack[-1].visible and not dropped
         if node.visible:
             self.stack[-1].children.append(node)
@@ -85,7 +110,7 @@ class Tree(HTMLParser):
                 break
 
     def handle_data(self, data):
-        if self.stack[-1].visible:
+        if self.stack[-1].visible and not self.stack[-1].mute:
             self.stack[-1].children.append(data)
 
 
@@ -116,14 +141,14 @@ def _code_text(node):
     return "".join(_code_text(child) for child in node.children)
 
 
-def html_markdown(html: str) -> str:
-    tree = Tree()
+def html_markdown(html: str, everything: bool = False) -> str:
+    tree = Tree(everything)
     tree.feed(html.replace("\0", ""))
     tree.close()
     root = tree.body
     mains = [n for n in tree.candidates if n.tag != "article" or n.attrs.get("role") == "main"]
     # Several <article>s and no <main>: a forum thread or a list of posts, so the whole body.
-    if mains or len(tree.candidates) == 1:
+    if not everything and (mains or len(tree.candidates) == 1):
         # The candidate with the most text: on recipe and news pages the first <article> is often
         # a "related" card. One holding under MAIN_SHARE of the body's text is not the main part.
         size = lambda n: len("".join(_raw(n).split()))
