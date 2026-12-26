@@ -714,7 +714,7 @@ class Camofox:
     async def _close_quietly(self, tab: str) -> None:
         try:
             await self.close(tab)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):       # or an id that is not one
             pass
 
     async def drop_session(self) -> None:

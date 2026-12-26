@@ -32,6 +32,7 @@ def names(monkeypatch):
 @pytest.mark.parametrize("url, sent", [
     ("https://faß.example/a?b=ü", "https://xn--fa-hia.example/a?b=ü"),
     ("https://user@MÜNCHEN.example:8443/", "https://user@xn--mnchen-3ya.example:8443/"),
+    ("https://ΟΔΟΣ.example/", "https://xn--pxavbq.example/"),       # not the other final letter, "ς"
     ("https://i❤.example/", "https://xn--i-7iq.example/"),
     ("https://plain_name.example/", "https://plain_name.example/"),
 ])
@@ -89,3 +90,34 @@ def test_debug_stays_bilatus_own():
     finally:
         root.setLevel(before[0])
         library.setLevel(before[1])
+
+
+def test_both_spellings_of_a_name_are_one_site():
+    from bilatu.firecrawl import _host_ok
+    from bilatu.search import host_matches
+    written, sent = "https://www.münchen.example/a", "https://www.xn--mnchen-3ya.example/b"
+    assert guard.site_of(written) == guard.site_of(sent) == "xn--mnchen-3ya.example"
+    assert _host_ok(written, sent, False, False) and _host_ok(sent, written, False, False)
+    assert host_matches(written, ["xn--mnchen-3ya.example"]) and host_matches(sent, ["münchen.example"])
+
+
+@pytest.mark.parametrize("answer", [b"not json", b"[1]", b""])
+async def test_a_converter_answer_that_makes_no_sense_is_a_failed_conversion(monkeypatch, answer):
+    from bilatu import convert
+
+    class Child:
+        returncode = 0
+
+        async def communicate(self, job):
+            return answer, None
+
+    async def start(*args, **kwargs):
+        return Child()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    with pytest.raises(convert.ConversionFailed):
+        await convert._in_child(b"")
+
+
+async def test_closing_quietly_takes_any_id():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))) as c:
+        await Camofox("http://camofox", c)._close_quietly("../x")

@@ -19,8 +19,7 @@ class TargetRefused(ToolError, ValueError):
 
 def site_of(url: str) -> str:
     """The registrable-ish part of the host that pacing and lane memory key on."""
-    host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    parts = host.split(".")
+    parts = host_of(url).split(".")
     if len(parts) > 2 and parts[-2] in ("co", "com", "org", "net", "ac", "gov", "edu") and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
@@ -34,6 +33,24 @@ def _ascii_host(host: str) -> str:
         return ".".join(p if p.isascii() else "xn--" + p.encode("punycode").decode() for p in plain.split("."))
     except (idna.IDNAError, UnicodeError) as exc:
         raise TargetRefused("not a valid host name") from exc
+
+
+def host_of(url: str) -> str:
+    """The URL's host for comparing: ASCII and lower case, without a final dot; "" when it has none."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if not host.isascii():
+        try:
+            host = _ascii_host(_written_host(parts.netloc))
+        except TargetRefused:
+            pass                # no name a browser would open: compared as written
+    return host.rstrip(".")
+
+
+def _written_host(netloc: str) -> str:
+    """The host as written: lowering it first, as `hostname` does, can change a Greek name."""
+    host = netloc.rpartition("@")[2]
+    return host.rpartition(":")[0] if ":" in host else host
 
 
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -70,7 +87,7 @@ async def check_target(url: str, allow_private: bool = False) -> str:
     host = parts.hostname
     if not host.isascii():
         # The backend gets the very name that is checked here.
-        host = _ascii_host(host)
+        host = _ascii_host(_written_host(parts.netloc))
         user, at, _ = parts.netloc.rpartition("@")
         try:
             port = "" if parts.port is None else f":{parts.port}"

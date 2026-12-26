@@ -34,7 +34,7 @@ from .fetcher import PDF_UNREAD
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
 from .limits import CRAWLS_PER_TOKEN
-from .guard import TargetRefused, check_landing, check_target, site_of
+from .guard import TargetRefused, check_landing, check_target, host_of, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError, matching_links
 from .search import host_matches
 
@@ -175,10 +175,10 @@ def _host_ok(url: str, base: str, subdomains: bool, external: bool) -> bool:
     if external:
         return True
     try:
-        host = (urlsplit(url).hostname or "").lower()
+        host = host_of(url)
     except ValueError:
         return False
-    root = (urlsplit(base).hostname or "").lower().removeprefix("www.")
+    root = host_of(base).removeprefix("www.")
     if host.removeprefix("www.") == root:
         return True
     return subdomains and host.endswith("." + root)
