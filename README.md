@@ -272,7 +272,7 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 | `research(query, sources, max_chars, …)` | Read ranked sources and return cited excerpts within one budget |
 | `fetch(url, fresh, max_chars, query, toc, section, must_contain, offset, include_links)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, a phrase check or its links), or why every lane refused it |
 | `crawl(url, limit, depth, query, max_chars, include_paths, exclude_paths)` | Several pages of a site: `pages`, the crawl's `status`, and `partial` when it did not finish. With `query`, pages without a match come without text, and long pages as the sections that answer it |
-| `map_site(url, limit, search)` | A site's links; `search` keeps those with one of its words in their URL, best match first |
+| `map_site(url, limit, search)` | A site's links; `search` keeps those with one of its words in their URL, best match first. `partial: true` and a `note` when not every link was seen |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_read`, `browse_screenshot`, `browse_close` | A real browser tab. See [browser tabs](docs/browser.md) |
 
 REST (for apps):
@@ -332,7 +332,7 @@ client's base URL to Bilatu (`http://bilatu:8080`, no path) and its API key to a
 | `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`; each result's `content_source` says `page` or `snippet`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
 | `POST /extract` | Up to 20 `urls` read through the lanes, as `markdown` or `text` (`format`); `include_images`; `query` keeps the most relevant passages. Pages no lane returned are in `failed_results` |
 | `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format` |
-| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; when that fails or takes more than two thirds of `timeout` (30 s; a large site's sitemap can take minutes), the answer is the links on the page itself, read in the time left |
+| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; a large site can take minutes, so crw stops after about two thirds of `timeout` (30 s) and the answer is the links found by then. When there are none, it is the links on the page itself, read in the time left |
 
 ```python
 from tavily import TavilyClient
@@ -354,7 +354,7 @@ and for tools that take a self-hosted Firecrawl URL). Set the client's API URL t
 |---|---|
 | `POST /v1/scrape`, `/v2/scrape` | One page read through the lanes: `formats` `markdown`, `html`, `rawHtml`, `links` (names or v2's `{"type": ...}` objects), `timeout` in milliseconds (up to 110 s), v2's `maxAge: 0` reads it fresh. `metadata` carries `title`, `description`, `language`, `sourceURL`, `url` and `statusCode` |
 | `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`, `timeout` in milliseconds for the whole search; `scrapeOptions.formats` also reads each result. v1 answers with one list (web, then news), v2 with `data.web` and `data.news` |
-| `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains` |
+| `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains`. `warning` says when not every link was seen |
 | `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once and at most two per token |
 
 ```python
