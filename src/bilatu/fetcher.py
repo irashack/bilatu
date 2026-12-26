@@ -219,8 +219,7 @@ class Fetcher:
 
     async def _run_fetch(self, url: str, key: tuple, raw: bool, deadline: float, limit: float, strict: bool) -> Page:
         try:
-            async with self.slots.hold(wait=deadline - time.monotonic()):
-                return await self._read(url, key, raw, deadline, limit, strict)
+            return await self._read(url, key, raw, deadline, limit, strict)
         except Busy:
             return fetch_timeout(url, limit, ["waiting for other reads to finish: out of time"])
 
@@ -262,7 +261,8 @@ class Fetcher:
             turn = await asyncio.wait_for(self.pacer(site), max(0.0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             return out_of_time(f"waiting for another request to {site}")
-        async with turn:
+        # A place only once it is this site's turn: reads that wait for one site hold none.
+        async with turn, self.slots.hold(wait=deadline - time.monotonic()):
             if not raw and sites.discourse_raw(url):
                 found = await self._discourse(url, site, deadline)
                 if found is not None:

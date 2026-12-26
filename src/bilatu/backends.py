@@ -389,6 +389,8 @@ def readable_crawl_page(page: dict, min_chars: int) -> bool:
 # The most of a crw answer that is read: one page or a map, and all pages of a crawl.
 CRW_ANSWER_MAX = 16 * 1024 * 1024
 CRW_CRAWL_MAX = 32 * 1024 * 1024
+# How long canceling a crawl may take in all.
+CANCEL_SECONDS = 10.0
 
 
 class AnswerTooLarge(RuntimeError):
@@ -408,9 +410,9 @@ class Crw:
                                       timeout=timeout) as r:
             content = bytearray()
             async for chunk in r.aiter_bytes():
-                content += chunk
-                if len(content) > limit:
+                if len(content) + len(chunk) > limit:
                     raise AnswerTooLarge(what, limit)
+                content += chunk
         return httpx.Response(r.status_code, content=bytes(content), request=r.request)
 
     async def scrape(self, url: str, raw: bool = False, renderer: str | None = None,
@@ -476,13 +478,12 @@ class Crw:
         """(crw's final status, or "timeout" when polling ran out, and the pages so far). Each page
         has `url` (where the crawl asked), `landed` (where it ended, after redirects) and
         `status` and `markdown`. Cancelling the caller cancels crw's job too."""
-        import asyncio
-        r = await self._ask("POST", "/v1/crawl", "crw's answer", CRW_ANSWER_MAX, 30, {
-            "url": url, "limit": limit, "maxDepth": depth, "scrapeOptions": {"formats": ["markdown"]}})
-        r.raise_for_status()
-        job = r.json().get("id")
-        if not job:
-            raise RuntimeError(_scrub(f"crw did not start a crawl: {r.text[:200]}"))
+        start = asyncio.ensure_future(self._start(url, limit, depth))
+        try:
+            job = await asyncio.shield(start)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._cancel_start(start))
+            raise
         loop = asyncio.get_running_loop()
         deadline = loop.time() + poll_seconds
         status = "timeout"
@@ -516,10 +517,31 @@ class Crw:
                           "markdown": str(p.get("markdown") or "")})
         return status, pages
 
+    async def _start(self, url: str, limit: int, depth: int) -> str:
+        r = await self._ask("POST", "/v1/crawl", "crw's answer", CRW_ANSWER_MAX, 30, {
+            "url": url, "limit": limit, "maxDepth": depth, "scrapeOptions": {"formats": ["markdown"]}})
+        r.raise_for_status()
+        job = r.json().get("id")
+        if not job:
+            raise RuntimeError(_scrub(f"crw did not start a crawl: {r.text[:200]}"))
+        return job
+
+    async def _cancel_start(self, start: asyncio.Future) -> None:
+        """Cancel a crawl that crw may have taken on, though its id has not arrived yet."""
+        try:
+            async with asyncio.timeout(CANCEL_SECONDS):
+                job = await start
+        except (TimeoutError, httpx.HTTPError, RuntimeError, ValueError, AttributeError):
+            return              # it did not start, or crw does not say
+        await self._cancel(job)
+
     async def _cancel(self, job: str) -> None:
         try:
-            await self.client.delete(f"{self.base}/v1/crawl/{job}", headers=self.headers, timeout=10)
-        except httpx.HTTPError:
+            # Only the answer's head is waited for.
+            async with (asyncio.timeout(CANCEL_SECONDS),
+                        self.client.stream("DELETE", f"{self.base}/v1/crawl/{job}", headers=self.headers)):
+                pass
+        except (httpx.HTTPError, TimeoutError):
             pass
 
     @staticmethod

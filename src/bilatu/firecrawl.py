@@ -494,16 +494,15 @@ class Firecrawl:
             most = Counter(j.client for j in finished).most_common(1)[0][0]
             del self.crawls[self._finished(most)[0].id]
 
-    def _trim(self, new: Crawl) -> None:
-        """Drop the token's oldest finished crawls while it keeps too much text, never the new one."""
-        kept = self._finished(new.client)
+    def _trim(self, owner: str) -> None:
+        """Drop the token's oldest finished crawls while it keeps too much text, never its newest."""
+        kept = self._finished(owner)
         over = sum(j.chars for j in kept) - CRAWL_CHARS_PER_TOKEN
-        for job in kept:
+        for job in kept[:-1]:
             if over <= 0:
                 break
-            if job is not new:
-                over -= job.chars
-                del self.crawls[job.id]
+            over -= job.chars
+            del self.crawls[job.id]
 
     async def crawl(self, body: dict, version: int, request: Request) -> dict:
         url = await self._target(body)
@@ -590,8 +589,9 @@ class Firecrawl:
         job.task = asyncio.create_task(run())
 
         def ended(_task) -> None:       # also when it was cancelled before its first step
+            job.task = None             # a cancelled one keeps the answers it had read
             slots.give(owner)
-            self._trim(job)
+            self._trim(owner)
         job.task.add_done_callback(ended)
         base = str(request.base_url).rstrip("/")
         out = {"success": True, "id": job.id, "url": f"{base}/v{version}/crawl/{job.id}"}

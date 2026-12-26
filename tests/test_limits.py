@@ -67,20 +67,42 @@ async def test_page_reads_at_once(monkeypatch):
         fetcher.slots = Slots(2)
         running = most = 0
 
-        async def read(url, *rest):
+        async def read(lane, tool, url, *rest):
             nonlocal running, most
             running, most = running + 1, max(most, running + 1)
             await asyncio.sleep(0.02)
             running -= 1
-            return Page(url, status=200, markdown="text")
-        monkeypatch.setattr(fetcher, "_fetch_uncached", read)
-        pages = await asyncio.gather(*(fetcher.fetch(f"https://example.org/{n}") for n in range(7)))
+            return Page(url, status=200, markdown="text " * 200)
+        monkeypatch.setattr(fetcher, "_one", read)
+        pages = await asyncio.gather(*(fetcher.fetch(f"https://site{n}.example/") for n in range(7)))
         assert all(p.ok for p in pages) and most == 2 and not fetcher.slots.held
 
         assert fetcher.slots.take() and fetcher.slots.take()
         started = time.monotonic()
-        page = await fetcher.fetch("https://example.org/late", deadline=0.1)
-        assert page.reason == "timeout" and "other reads" in page.tried[0] and time.monotonic() - started < 2
+        page = await fetcher.fetch("https://late.example/", deadline=0.1)
+        assert page.reason == "timeout" and time.monotonic() - started < 2
+        page = await fetcher._run_fetch("https://late.example/", ("md", "u"), False, time.monotonic() + 0.05, 0.05, False)
+        assert page.reason == "timeout" and "other reads" in page.tried[0]
+
+
+async def test_reads_waiting_for_one_site_leave_places_to_others(monkeypatch):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))) as c:
+        fetcher = Fetcher(cfg(), c)
+        fetcher.slots, go = Slots(2), asyncio.Event()
+
+        async def read(lane, tool, url, *rest):
+            if "busy" in url:
+                await go.wait()
+            return Page(url, status=200, markdown="text " * 200)
+        monkeypatch.setattr(fetcher, "_one", read)
+        busy = [asyncio.create_task(fetcher.fetch(f"https://busy.example/{n}")) for n in range(4)]
+        await asyncio.sleep(0.05)
+        assert (await fetcher.fetch("https://other.example/", deadline=2)).ok
+        go.set()
+        for task in busy:
+            task.cancel()
+        await asyncio.gather(*busy, return_exceptions=True)
+        assert not fetcher.slots.held
 
 
 async def endless(sent):
@@ -110,6 +132,28 @@ async def test_an_answer_of_crw_is_read_up_to_its_limit(monkeypatch):
         with pytest.raises(AnswerTooLarge):
             await asyncio.wait_for(crw.map("https://example.org/"), 5)
     assert len(sent) <= 3 * 12 and ("DELETE", "/v1/crawl/j1") in seen
+
+
+@pytest.mark.parametrize("answer", [httpx.Response(200, json={"id": "j1"}), httpx.Response(500)])
+async def test_a_crawl_canceled_while_it_starts_is_canceled_in_crw(answer):
+    asked, go, seen = asyncio.Event(), asyncio.Event(), []
+
+    async def handle(req):
+        seen.append(req.method)
+        if req.method == "POST":
+            asked.set()
+            await go.wait()
+            return answer
+        return httpx.Response(200, content=endless([]))         # an answer without an end is not read
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+        task = asyncio.create_task(Crw("http://crw", c).crawl_job("https://example.org/", 5, 1))
+        await asked.wait()
+        task.cancel()
+        await asyncio.sleep(0.01)
+        go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert seen == (["POST", "DELETE"] if answer.status_code == 200 else ["POST"])
 
 
 @pytest.fixture
@@ -183,7 +227,9 @@ def test_a_token_only_pushes_out_its_own_crawls(monkeypatch):
     assert set(api.crawls) == {"t1", "m1", "m2"}        # not the oldest of all, "t1"
 
     monkeypatch.setattr(firecrawl, "CRAWL_CHARS_PER_TOKEN", 100)
-    api._trim(finished(api, "m3", "mine", now, chars=85))
+    finished(api, "m3", "mine", now, chars=85)
+    api._trim("mine")
     assert set(api.crawls) == {"t1", "m2", "m3"}
-    api._trim(finished(api, "m4", "mine", now + 1, chars=500))
+    finished(api, "m4", "mine", now + 1, chars=500)
+    api._trim("mine")
     assert set(api.crawls) == {"t1", "m4"}              # the newest stays, whatever its size
