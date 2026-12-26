@@ -26,6 +26,7 @@ from .convert import PDF_INCOMPLETE, ConversionFailed, Converter, judged, pdf_fr
 from .lane_history import LaneHistory
 from .metrics import Metrics
 from .config import Config, Lane
+from .limits import FETCHES_AT_ONCE, Busy, Slots
 from .guard import Pacer, TargetRefused, TTLCache, check_landing, check_target, site_of
 
 log = logging.getLogger("bilatu.fetch")
@@ -66,6 +67,7 @@ class Fetcher:
         self.history = LaneHistory()
         self.converter = Converter()
         self.pacer = Pacer(cfg.per_domain_interval)
+        self.slots = Slots(FETCHES_AT_ONCE)
         self._inflight: dict[tuple, tuple[asyncio.Future[Page], float]] = {}
         self.cache = TTLCache(cfg.cache_entries, cfg.cache_max_bytes, cfg.cache_max_page_bytes, size=page_bytes)
         self.memory: dict[str, str] = self._load_memory()
@@ -216,6 +218,13 @@ class Fetcher:
             del self._inflight[key]
 
     async def _run_fetch(self, url: str, key: tuple, raw: bool, deadline: float, limit: float, strict: bool) -> Page:
+        try:
+            async with self.slots.hold(wait=deadline - time.monotonic()):
+                return await self._read(url, key, raw, deadline, limit, strict)
+        except Busy:
+            return fetch_timeout(url, limit, ["waiting for other reads to finish: out of time"])
+
+    async def _read(self, url: str, key: tuple, raw: bool, deadline: float, limit: float, strict: bool) -> Page:
         token = _attempts.set(FetchAttempts(deadline if strict else None))
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic()) if strict else None):

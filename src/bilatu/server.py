@@ -34,6 +34,7 @@ from .search import MERGE_CANDIDATES_PER_BACKEND, SearchOptions, combine_results
 from .excerpt import _tokens, excerpt, head_tail
 from . import tabview, views
 from .fetcher import Fetcher
+from .limits import CRAWL_WAIT_SECONDS, CRAWLS_AT_ONCE, CRAWLS_PER_TOKEN, Busy, Slots
 from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
 from .paths import matching_links, path_filter
 
@@ -82,6 +83,8 @@ ACTS = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_h
 TOP_UP_SECONDS = 10.0
 
 
+# The owner of what callers do on a server without tokens.
+ANYONE = "anonymous"
 TABS_KEPT = 500
 TABS_MAX_BYTES = 64 * 1024 * 1024
 TAB_TTL = 6 * 3600.0
@@ -97,6 +100,7 @@ class State:
         self.metrics = Metrics()
         self.fetcher = Fetcher(cfg, self.client, self.metrics)
         self.search_cache = TTLCache(cfg.cache_entries)
+        self.crawl_slots = Slots(CRAWLS_AT_ONCE, CRAWLS_PER_TOKEN)
         self.tokens = _load_tokens(cfg.tokens_file)
         self.last_search: dict = {}
         # Each tab as its agent last saw it (tabview): the refs it holds, and what a change is measured from.
@@ -362,16 +366,26 @@ class State:
         return Camofox(self.cfg.camofox, self.client, self.cfg.camofox_key(), user=user)
 
 
-def browser_user(ctx: Context | None) -> str | None:
-    """The camofox user id for the token behind this MCP call: camofox keeps one browser context
-    (cookies, storage, sign-ins) per user id, so each token gets its own. Without
-    tokens there is no one to tell apart, and the browse tools share Camofox.USER."""
+def token_id(token: str) -> str:
+    """Which token, not just its name (names may repeat), and not the token itself."""
+    return hashlib.sha256(token.encode()).hexdigest()[:32]
+
+
+def caller_id(ctx: Context | None) -> str | None:
+    """token_id() of the token behind this MCP call, or None."""
     try:
         request = ctx.request_context.request
     except (AttributeError, ValueError):
         return None
-    token_id = (getattr(request, "scope", None) or {}).get("state", {}).get("bilatu_token_id")
-    return f"{Camofox.USER}-{token_id}" if token_id else None
+    return (getattr(request, "scope", None) or {}).get("state", {}).get("bilatu_token_id")
+
+
+def browser_user(ctx: Context | None) -> str | None:
+    """The camofox user id for the token behind this MCP call: camofox keeps one browser context
+    (cookies, storage, sign-ins) per user id, so each token gets its own. Without
+    tokens there is no one to tell apart, and the browse tools share Camofox.USER."""
+    caller = caller_id(ctx)
+    return f"{Camofox.USER}-{caller}" if caller else None
 
 
 def _load_tokens(path: str | None) -> dict[str, str]:
@@ -633,7 +647,8 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                           "(e.g. ^/docs/). `partial: true` means the crawl did not finish (`status`), so a page missing "
                           "from it may still exist. `skipped` counts pages left out: blocked, empty or filtered.")
     async def crawl(url: str, limit: int = 10, depth: int = 1, query: str = "", max_chars: int | None = None,
-                    include_paths: list[str] | None = None, exclude_paths: list[str] | None = None) -> dict:
+                    include_paths: list[str] | None = None, exclude_paths: list[str] | None = None,
+                    ctx: Context | None = None) -> dict:
         limit = max(1, min(limit, 50))
         try:
             paths = path_filter(include_paths, exclude_paths)
@@ -643,8 +658,11 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         lane = state.fetcher.crw_lane(site_of(url))
         # crw takes no path filter: it applies to the pages crw returns, so ask for more of them.
         try:
-            status, found = await Crw(lane.crw, state.client, lane.backend_key("crw")).crawl_job(
-                url, 50 if paths else limit, max(0, min(depth, 3)))
+            async with state.crawl_slots.hold(caller_id(ctx) or ANYONE, CRAWL_WAIT_SECONDS):
+                status, found = await Crw(lane.crw, state.client, lane.backend_key("crw")).crawl_job(
+                    url, 50 if paths else limit, max(0, min(depth, 3)))
+        except Busy:
+            raise ToolError("other crawls are still running: try again shortly, or fetch the pages you need") from None
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             # Said without the backend's address.
             raise ToolError(_scrub(f"the crawl failed ({type(exc).__name__}: {exc})")[:300]) from None
@@ -1139,8 +1157,7 @@ class TokenAuth:
             return await resp(scope, receive, send)
         state = scope.setdefault("state", {})
         state["bilatu_client"] = self.tokens[token]
-        # Which token, not just its name (names may repeat): what owns a Firecrawl crawl.
-        state["bilatu_token_id"] = hashlib.sha256(token.encode()).hexdigest()[:32]
+        state["bilatu_token_id"] = token_id(token)      # what owns a crawl, a tab, a snapshot
         return await self._sized(scope, receive, send, headers, limit)
 
     async def _sized(self, scope, receive, send, headers: dict[bytes, bytes], limit: int):

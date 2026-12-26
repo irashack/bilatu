@@ -19,6 +19,7 @@ import os
 import re
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag, urljoin, urlsplit
 
@@ -32,6 +33,7 @@ from .excerpt import excerpt
 from .fetcher import PDF_UNREAD
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
+from .limits import CRAWLS_PER_TOKEN
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError, matching_links
 from .search import host_matches
@@ -44,11 +46,10 @@ MAX_SEARCH = 20
 MAX_MAP = 1000
 MAX_CRAWL_PAGES = 50
 MAX_CRAWL_DEPTH = 3
-CRAWLS_AT_ONCE = 4
-# One token may run only this many of them, so it can't hold every slot.
-CRAWLS_PER_TOKEN = 2
 CRAWL_KEEP_SECONDS = 3600
+# Finished crawls kept, in all, and the characters of them for one token (four full ones).
 CRAWLS_KEPT = 100
+CRAWL_CHARS_PER_TOKEN = 12_000_000
 # Path filters run Python regular expressions on the event loop: keep them small.
 MAX_PATH_CHARS = 2048
 
@@ -199,6 +200,11 @@ class Crawl:
     def end(self, status: str, error: str = "") -> None:
         if self.status == "scraping":
             self.status, self.error, self.finished = status, error, time.time()
+
+    @property
+    def chars(self) -> int:
+        """About how much text the crawl's pages hold."""
+        return sum(len(d.get("markdown", "")) + sum(map(len, d.get("links", ()))) for d in self.data)
 
     @property
     def expires(self) -> float:
@@ -476,15 +482,33 @@ class Firecrawl:
             if job.status != "scraping" and job.expires < now:
                 del self.crawls[job_id]
 
+    def _finished(self, owner: str | None = None) -> list[Crawl]:
+        """The finished crawls (of one token), oldest first."""
+        return sorted((j for j in self.crawls.values() if j.status != "scraping" and owner in (None, j.client)),
+                      key=lambda j: j.finished)
+
+    def _make_room(self) -> None:
+        """Room for one more crawl: the oldest of the token that keeps the most goes."""
+        finished = self._finished()
+        if len(self.crawls) >= CRAWLS_KEPT and finished:
+            most = Counter(j.client for j in finished).most_common(1)[0][0]
+            del self.crawls[self._finished(most)[0].id]
+
+    def _trim(self, new: Crawl) -> None:
+        """Drop the token's oldest finished crawls while it keeps too much text, never the new one."""
+        kept = self._finished(new.client)
+        over = sum(j.chars for j in kept) - CRAWL_CHARS_PER_TOKEN
+        for job in kept:
+            if over <= 0:
+                break
+            if job is not new:
+                over -= job.chars
+                del self.crawls[job.id]
+
     async def crawl(self, body: dict, version: int, request: Request) -> dict:
         url = await self._target(body)
         self._expire()
         owner = _owner(request)
-        running = [j for j in self.crawls.values() if j.status == "scraping"]
-        if sum(1 for j in running if hmac.compare_digest(j.client, owner)) >= CRAWLS_PER_TOKEN:
-            raise FirecrawlError(429, f"this token already runs {CRAWLS_PER_TOKEN} crawls: wait for one to finish")
-        if len(running) >= CRAWLS_AT_ONCE or len(running) >= CRAWLS_KEPT:
-            raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
         paths = _path_filter(body)
         limit = _int(body, "limit", 10, 1, MAX_CRAWL_PAGES)
         depth_key = "maxDiscoveryDepth" if version == 2 and "maxDiscoveryDepth" in body else "maxDepth"
@@ -556,11 +580,19 @@ class Firecrawl:
                 job.end("failed", "the crawl failed")
 
         # Only a validated new job needs a slot. Lookups never evict unexpired jobs.
-        if len(self.crawls) >= CRAWLS_KEPT:
-            oldest = min((j for j in self.crawls.values() if j.status != "scraping"), key=lambda j: j.finished)
-            del self.crawls[oldest.id]
+        slots = self.state.crawl_slots
+        if not slots.take(owner):
+            if slots.full_for(owner):
+                raise FirecrawlError(429, f"this token already runs {CRAWLS_PER_TOKEN} crawls: wait for one to finish")
+            raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
+        self._make_room()
         self.crawls[job.id] = job
         job.task = asyncio.create_task(run())
+
+        def ended(_task) -> None:       # also when it was cancelled before its first step
+            slots.give(owner)
+            self._trim(job)
+        job.task.add_done_callback(ended)
         base = str(request.base_url).rstrip("/")
         out = {"success": True, "id": job.id, "url": f"{base}/v{version}/crawl/{job.id}"}
         if warnings:
