@@ -270,7 +270,7 @@ MCP (streamable HTTP at `/mcp`, or `bilatu stdio`):
 |---|---|
 | `search(query, limit, fresh, …)` | Results with titles, URLs, snippets, engines and available publication dates. See [filters](docs/search.md) |
 | `research(query, sources, max_chars, …)` | Read ranked sources and return cited excerpts within one budget |
-| `fetch(url, fresh, max_chars, query, toc, section, must_contain)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, or a phrase check), or why every lane refused it |
+| `fetch(url, fresh, max_chars, query, toc, section, must_contain, offset, include_links)` | The page as markdown (or the sections that answer `query`, its table of contents, one section, a phrase check or its links), or why every lane refused it |
 | `crawl(url, limit, depth, query, max_chars, include_paths, exclude_paths)` | Several pages of a site: `pages`, the crawl's `status`, and `partial` when it did not finish. With `query`, pages without a match come without text, and long pages as the sections that answer it |
 | `map_site(url, limit, search)` | A site's links; `search` keeps those with one of its words in their URL, best match first |
 | `browse_open`, `browse_act`, `browse_snapshot`, `browse_read`, `browse_screenshot`, `browse_close` | A real browser tab. See [browser tabs](docs/browser.md) |
@@ -293,7 +293,7 @@ With just a character limit, Bilatu keeps the start and end of the page. Firecra
 `POST /v1/scrape` and `/v2/scrape` accept the same options in JSON as `query` and `maxChars`
 (`max_chars` also works). The response includes an `excerpt` field describing the selection.
 
-Three more ways to read less (MCP `fetch` and `GET /v1/fetch`):
+More ways to read less (MCP `fetch` and `GET /v1/fetch`):
 
 - `toc` (`toc=1` in REST) lists the page's headings, each with a section id (`s1`, `s2`, …; `s0`
   is the text before the first heading), its level and its size in characters.
@@ -302,11 +302,21 @@ Three more ways to read less (MCP `fetch` and `GET /v1/fetch`):
 - `must_contain` takes up to 8 phrases (REST: repeat `must_contain=`). Each comes back with a
   `status`, its `count`, the `sections` it is in and up to three `excerpts`. A phrase not found is
   `absent` when Bilatu read the whole page and `unverified` when it read part of it (`partial`:
-  Reddit replies it did not open, OCR pages it did not reach, answers past the first 30). Phrases
-  match literally, ignoring case and runs of whitespace; they are not regular expressions, so a
-  caller's pattern can't tie up the server. A phrase over 200 characters is `unverified`, not checked
+  Reddit replies it did not open, OCR pages it did not reach, answers past the first 30, the rest of a
+  paywalled article). It comes with the `closest` passage, when one holds at least half its words.
+  Phrases match literally, ignoring case, runs of whitespace, emphasis and the style of quotes and
+  dashes, and a number matches as a whole (`30` is not in `300`). They are not regular expressions, so
+  a caller's pattern can't tie up the server. A phrase over 200 characters is `unverified`, not checked
   by its start. Asked alone, `must_contain` returns only the
   findings; add `query`, `section` or `max_chars` to get text too.
+- `offset` reads a long text without headings (a transcript) in windows of `max_chars`: pass the
+  `next_offset` each answer gives, until there is none. With `section`, it counts within the section.
+- `include_links` (`include_links=1` in REST) lists the links in the page's text, up to 100, each once.
+
+`partial: true` says that only part of the page was read, and `note` why: a paywall or sign-up wall after
+the first paragraphs, a video without its transcript, a thread without all its comments. `landed` is the
+address a redirect led to. Text that a page's own markup hides (`display: none`, zero-size, invisible
+characters) is dropped where Bilatu converts the HTML itself, except in tabs and accordions marked as such.
 
 GitHub's "You signed in with another tab or window" session banners and signed-out comment
 controls are cut from fetched pages. The ideas for these views come from donsetch; no code is
@@ -318,7 +328,7 @@ client's base URL to Bilatu (`http://bilatu:8080`, no path) and its API key to a
 
 | Endpoint | Does |
 |---|---|
-| `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
+| `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`; each result's `content_source` says `page` or `snippet`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
 | `POST /extract` | Up to 20 `urls` read through the lanes, as `markdown` or `text` (`format`); `include_images`; `query` keeps the most relevant passages. Pages no lane returned are in `failed_results` |
 | `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format` |
 | `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; when that fails or takes more than two thirds of `timeout` (30 s; a large site's sitemap can take minutes), the answer is the links on the page itself, read in the time left |

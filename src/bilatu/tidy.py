@@ -2,6 +2,9 @@
 import re
 from itertools import groupby
 
+# Characters no reader sees: zero-width spaces, soft hyphens, direction overrides and Unicode tags
+# (which can spell out hidden text). The zero-width joiners stay: Persian and emoji need them.
+_INVISIBLE = re.compile("[\u00ad\u200b\u2060-\u2064\ufeff\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 # Recognize inline destinations with escapes and parenthesized URL components.
 _DEST = r"\((?:\\.|[^()\\\n]|\((?:\\.|[^()\\\n])*\))*\)"
 _LINK = re.compile(r"(?<!!)\[([^\[\]\n]*)\]" + _DEST)
@@ -178,6 +181,7 @@ def _spacing(lines):
 
 def tidy(markdown: str) -> str:
     """Remove recognizable page chrome, including sections emptied by earlier rules."""
+    markdown = _INVISIBLE.sub("", markdown)
     while True:
         lines = []
         for line in _farms(_lines(markdown)):

@@ -8,7 +8,10 @@ phrases the page must contain.
   excerpts. A phrase not found is "absent" only when Bilatu read the whole page; when it read
   part of it (comments it did not open, OCR pages it did not reach, answers past the first
   page) the phrase is "unverified", so a claim is never reported false on a partial read.
-  Phrases are matched literally, ignoring case and runs of whitespace: patterns from a caller
+  A phrase not found comes with the closest passage, when one holds at least half its words.
+  A number matches as a whole: "30" is not found in "300" or "30.5".
+  Phrases are matched literally, ignoring case, runs of whitespace, emphasis marks and the style
+  of quotes and dashes: patterns from a caller
   are not compiled as regular expressions, so a pattern cannot tie up the server. A phrase
   longer than MAX_PHRASE_CHARS is not checked ("unverified"), never checked by its start alone.
 
@@ -20,12 +23,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .excerpt import _lines
+from .excerpt import STOPWORDS, _lines, _tokens
 
 MAX_PHRASES = 8
 MAX_PHRASE_CHARS = 200
 EXCERPTS_PER_PHRASE = 3
 EXCERPT_RADIUS = 160
+# One character for one, so positions in the page stay true.
+_PLAIN = str.maketrans("‘’‚“”„‐‑‒–—−", "'''\"\"\"------")
+_PIECE = re.compile(r"\S[^\n]{0,320}(?!\S)|\S{1,320}")
 
 
 @dataclass
@@ -78,12 +84,26 @@ def section(markdown: str, wanted: str) -> tuple[str, dict] | None:
 
 
 def _pattern(phrase: str) -> re.Pattern:
-    words = phrase.split()
-    return re.compile(r"\s+".join(map(re.escape, words)), re.I)
+    body = r"[*_`]*\s+[*_`]*".join(map(re.escape, phrase.split()))
+    before = r"(?<!\d)(?<!\d[.,])" if phrase[0].isdigit() else ""
+    after = r"(?!\d|[.,]\d)" if phrase[-1].isdigit() else ""
+    return re.compile(before + body + after, re.I)
+
+
+def _closest(pieces: list[tuple[int, str, set[str]]], phrase: str) -> tuple[int, str] | None:
+    """(position, text) of the passage with the most of the phrase's words, when it has half of them."""
+    words = set(_tokens(phrase))
+    words = words - STOPWORDS or words
+    best = max(pieces, key=lambda p: len(words & p[2]), default=None)
+    if best is None or not words or 2 * len(words & best[2]) < len(words):
+        return None
+    return best[0], best[1]
 
 
 def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]:
     found = sections(markdown)
+    plain = markdown.translate(_PLAIN)
+    pieces = None      # the page in passages, with their words: made when a phrase is missing
 
     def where(pos: int) -> str:
         own = [s for s in found if s.start <= pos < s.own_end]
@@ -100,7 +120,7 @@ def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]
                         "why": f"the phrase is longer than {MAX_PHRASE_CHARS} characters; "
                                "ask for a shorter one"})
             continue
-        hits = list(_pattern(phrase).finditer(markdown))
+        hits = list(_pattern(phrase.translate(_PLAIN)).finditer(plain))
         ids: list[str] = []
         for m in hits:
             sid = where(m.start())
@@ -117,5 +137,10 @@ def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]
             row.update(sections=ids, excerpts=excerpts)
         elif partial:
             row["why"] = "Bilatu read only part of this page; the phrase may be in the rest"
+        if not hits:
+            if pieces is None:
+                pieces = [(m.start(), m[0], set(_tokens(m[0]))) for m in _PIECE.finditer(markdown)]
+            if near := _closest(pieces, phrase):
+                row["closest"] = {"section": where(near[0]), "text": " ".join(near[1].split())}
         out.append(row)
     return out

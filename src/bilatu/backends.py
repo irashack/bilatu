@@ -110,6 +110,8 @@ class Page:
     # Bilatu read part of the content only (comments it did not open, OCR pages it did not
     # reach): a phrase not found in it is unverified, not absent.
     partial: bool = False
+    # The site gave the start of an article and asks for a subscription or an account for the rest.
+    paywalled: bool = False
     # The read was cut short (a page or window that did not answer), not just capped: such a
     # page is not cached, so the next fetch reads it again.
     interrupted: bool = False
@@ -144,6 +146,26 @@ def readable_chars(text: str) -> int:
 
 # How a browser shows a JSON or plain-text response: a document whose body is one <pre>.
 BROWSER_TEXT_VIEW = re.compile(r"<body[^>]*>\s*<pre[^>]*>(.*?)</pre>\s*(?:<div[^>]*></div>\s*)*</body>", re.S | re.I)
+
+
+# What an article's teaser ends with. Phrases that also stand in the header of an open page
+# ("already a subscriber? log in") are not enough.
+PAYWALL = re.compile(
+    r"(?:subscribe|sign in|log in|sign up|register|create (?:a|your) (?:free )?account)(?: now| today)? to "
+    r"(?:continue|keep) reading|"
+    r"to (?:continue|keep) reading(?: this (?:article|story|post))?, (?:please )?(?:subscribe|sign|log|register|create|become)|"
+    r"(?:subscribe|sign in|log in|register) to read (?:the (?:full|rest)|this (?:article|story|post))|"
+    r"this (?:article|story|content|post) is (?:only |exclusively )?(?:available (?:only )?)?"
+    r"(?:for|to|reserved for|exclusive to) (?:paid |paying |registered )?(?:subscribers|members)|"
+    r"you(?:'|’)?(?:ve| have) (?:reached|used|read) (?:all )?(?:your|the) (?:\w+ ){0,3}(?:free )?articles?\b|"
+    r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:this|the full|the rest of this) (?:article|story|post)", re.I)
+# Longer than this, the page is taken as the whole article with an offer under it.
+TEASER_CHARS = 4000
+
+
+def teaser(markdown: str) -> bool:
+    """The start of an article, cut off by a paywall or a sign-up wall."""
+    return bool(PAYWALL.search(markdown)) and readable_chars(markdown) < TEASER_CHARS
 
 
 def not_html(content_type: str, body: str, html: str = "") -> bool:
@@ -368,6 +390,11 @@ class Crw:
         data = d.get("data") or {}
         meta = data.get("metadata") or {}
         error = "" if d.get("success", r.is_success) else _scrub(str(d.get("error") or f"crw answered {r.status_code}"))
+        # crw's v1 API names the address a redirect led to in a warning only.
+        warnings = data.get("warnings")
+        warnings = [*(warnings if isinstance(warnings, list) else []), data.get("warning"), d.get("warning")]
+        landed = next((w.removeprefix("redirected_to:").strip() for w in warnings
+                       if isinstance(w, str) and w.startswith("redirected_to:")), "")
         status = _int(meta.get("statusCode")) or _int(meta.get("status_code"))
         if not status:
             # Without a status of the site's, crw's own answer stands in only as a refusal word:
@@ -377,7 +404,7 @@ class Crw:
                     raw=data.get("rawHtml") or data.get("html") or "",
                     content_type=str(data.get("contentType") or meta.get("contentType") or ""),
                     via=f"crw/{meta.get('renderedWith') or meta.get('renderer') or '?'}", error=error[:300],
-                    landed=str(meta.get("url") or meta.get("finalUrl") or ""),
+                    landed=str(meta.get("url") or meta.get("finalUrl") or landed),
                     description=_text(meta.get("description") or meta.get("ogDescription")),
                     language=_text(meta.get("language")))
         if re.match(r"\s*pdf_scanned\b", error):

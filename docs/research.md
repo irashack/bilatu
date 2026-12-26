@@ -23,9 +23,13 @@ to 12,000, must be at least 512, and is capped by the server's configured
 `max_chars`. `fresh` bypasses Bilatu's caches. The publication date bounds
 and source preferences follow the [search options](search.md).
 
+Pass `urls` (up to 8) to read pages you already have. Bilatu then does not search, so date and domain
+options are refused, and a page that cannot be read is listed in `unavailable`, not replaced.
+
 Each source has a `url`, `title`, excerpt `markdown`, excerpt `headings`, and
 `clipped` and `partial` flags. A redirect can supply `landed` with the retrieved
-URL. `clipped` means the excerpt covers only part of the readable page.
+URL, `note` says how the page was read (OCR, a paywalled start), and `published_at`, with
+`date_source`, is the date the search gave. `clipped` means the excerpt covers only part of the readable page.
 `partial` means the page read or overall research was incomplete. Cite the
 page behind each statement and distinguish the excerpts' evidence from any
 deductions you make.
@@ -34,6 +38,9 @@ The tool may return a partial bundle when there are too few results, a page
 fails to load, a page has no matching excerpt, or the budget is exhausted.
 `unavailable` lists affected URLs and reasons when there is room. Common
 reasons include `timeout`, `refused`, `gone`, `no_match`, and `budget`.
+A page with the same text or final address as a source already read is a `duplicate`, and the start of
+a paywalled article a `paywall`: the next result replaces both. When there is none, the paywalled start
+is given as a `partial` source. `other_site` is a page that redirected off the `include_domains`.
 A search that reaches the research deadline returns a partial bundle with
 `reason: "search_timeout"`. An all-empty or failed search returns a
 `search degraded` tool error. Invalid arguments return a tool error. A

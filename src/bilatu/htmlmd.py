@@ -8,6 +8,11 @@ DROP = set("script style noscript svg template head iframe form button nav heade
 ROLES = set("navigation banner contentinfo complementary dialog search".split())
 NOISE = set(("cookie consent gdpr banner newsletter subscribe related recommended share sharing social "
              "breadcrumb sidebar footer header navbar nav menu promo advert ad ads popup modal").split())
+# Text the page's own markup keeps from its readers, a place to hide instructions for an agent. An
+# opened-on-click panel (ARIA's tabpanel and region) is the page's content.
+UNSEEN = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0*\.?0+\s*(?:!|;|$)|"
+                    r"font-size\s*:\s*0(?:px|em|rem|pt|%)?\s*(?:!|;|$))", re.I)
+PANELS = {"tabpanel", "region"}
 BLOCK = set("article aside blockquote div dl footer form h1 h2 h3 h4 h5 h6 header main nav ol p pre section table ul".split())
 
 
@@ -56,6 +61,9 @@ class Tree(HTMLParser):
         dropped = (tag in DROP or role in ROLES or "hidden" in attrs
                    or (attrs.get("aria-hidden") or "").lower() == "true"
                    or NOISE.intersection(re.split(r"[\W_]+", names.lower())))
+        # Some sites hide the whole page until their script has run: never drop it for that.
+        dropped = dropped or (tag not in {"html", "body", "main", "article"} and role not in PANELS | {"main"}
+                              and bool(UNSEEN.search(attrs.get("style") or "")))
         node.visible = self.stack[-1].visible and not dropped
         if node.visible:
             self.stack[-1].children.append(node)

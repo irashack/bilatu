@@ -1,5 +1,6 @@
 """Bounded, extractive research. Evidence comes from fetched pages, never snippets."""
 import asyncio
+import hashlib
 import json
 
 import httpx
@@ -49,7 +50,8 @@ async def _read(state, row, terms, fresh, deadline, on_site=lambda url: True):
             text = page.markdown or page.raw
             if terms and not await off_loop(len(text), lambda: any(t in terms for t in _tokens(text))):
                 return None, "no_match"
-            return page, ""
+            # The start of a paywalled article gives way to a whole one, when there is one.
+            return page, "paywall" if page.paywalled else ""
     except TargetRefused:
         return None, "refused"
     except TimeoutError:
@@ -80,6 +82,19 @@ def cancel_pending(tasks):
             task.cancel()
 
 
+# Shorter texts can be equal without being one article.
+SAME_TEXT_CHARS = 400
+
+
+def _identity(row, page):
+    """What makes two pages one source: the address they ended on, or the same text."""
+    keys = {url_key(page.landed or row["url"])}
+    text = " ".join((page.markdown or page.raw).split())
+    if len(text) >= SAME_TEXT_CHARS:
+        keys.add(hashlib.sha256(text.encode("utf-8", "replace")).hexdigest())
+    return keys
+
+
 async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lambda url: True):
     """Start in rank order. Use at most one spare read and three slots in total."""
     loop = asyncio.get_running_loop()
@@ -89,6 +104,8 @@ async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lam
     active = {}
     ready = {}
     failed = {}
+    spare = {}      # paywalled starts: used when nothing better was read
+    seen = set()    # what the ready pages are (_identity)
     try:
         while len(ready) < sources and (waiting or active):
             now = loop.time()
@@ -130,17 +147,69 @@ async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lam
                 if task in done:
                     del active[i]
                     page, reason = task.result()
-                    if page:
-                        ready[i] = page
+                    if page and not reason:
+                        keys = _identity(rows[i], page)
+                        if keys & seen:
+                            failed[i] = "duplicate"
+                        else:
+                            ready[i] = page
+                            seen |= keys
+                    elif page:
+                        spare[i], failed[i] = page, reason
                     else:
                         failed[i] = reason
     finally:
         cancel_pending(task for task, _ in active.values())
+    for i in sorted(spare)[:max(0, sources - len(ready))]:
+        ready[i] = spare[i]
+        del failed[i]
     return [(rows[i], ready[i]) for i in sorted(ready)[:sources]], [
         {"url": rows[i]["url"], "reason": failed[i]} for i in sorted(failed)]
 
 
-async def collect(state, query, sources, max_chars, *, fresh=False, **options):
+def _known(urls):
+    """The caller's own addresses as rows, each once, and the ones that are none."""
+    rows, bad, seen = [], [], set()
+    for url in urls:
+        try:
+            site_of(url)
+            key = url_key(url)
+        except ValueError:
+            bad.append({"url": url[:500], "reason": "invalid_url"})
+            continue
+        if key not in seen:
+            seen.add(key)
+            rows.append({"url": url})
+    return rows, bad
+
+
+async def _search(state, query, sources, fresh, options):
+    results = await state.search(query, limit=sources * 2, merge=True, research_sources=sources,
+                                 fresh=fresh, **options)
+    rows = []
+    seen = set()
+    for row in results:
+        try:
+            site_of(row["url"])
+        except ValueError:
+            continue
+        key = url_key(row["url"])
+        if key not in seen:
+            rows.append(row)
+            seen.add(key)
+        if len(rows) == 2 * sources:
+            break
+    return rows
+
+
+async def collect(state, query, sources, max_chars, *, fresh=False, urls=None, **options):
+    """`urls`: read these pages instead of searching for some."""
+    if urls:
+        if len(urls) > 8:
+            raise ValueError("urls takes at most 8 addresses")
+        if any(options.values()):
+            raise ValueError("urls names the pages to read: leave out dates and domain options")
+        sources = len(urls)
     if not query.strip() or not 1 <= sources <= 8:
         raise ValueError("provide a query and request between 1 and 8 sources")
     budget = min(max_chars, state.cfg.max_chars)
@@ -151,34 +220,27 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
     deadline = start + min(state.cfg.fetch_deadline, state.cfg.research_deadline)
     outcome = "error"
     try:
-        try:
-            async with asyncio.timeout_at(deadline):
-                results = await state.search(query, limit=sources * 2, merge=True, research_sources=sources,
-                                             fresh=fresh, **options)
-        except TimeoutError:
-            outcome = "empty"
-            return {"sources": [], "unavailable": [], "partial": True, "reason": "search_timeout"}
-        finally:
-            searched = loop.time()
-            state.metrics.observe("bilatu_research_duration_seconds", searched - start, phase="search")
-        rows = []
-        seen = set()
-        for row in results:
+        bad = []
+        if urls:
+            rows, bad = _known(urls)
+            sources = max(1, len(rows))
+            searched = start
+        else:
             try:
-                site_of(row["url"])
-            except ValueError:
-                continue
-            key = url_key(row["url"])
-            if key not in seen:
-                rows.append(row)
-                seen.add(key)
-            if len(rows) == 2 * sources:
-                break
+                async with asyncio.timeout_at(deadline):
+                    rows = await _search(state, query, sources, fresh, options)
+            except TimeoutError:
+                outcome = "empty"
+                return {"sources": [], "unavailable": [], "partial": True, "reason": "search_timeout"}
+            finally:
+                searched = loop.time()
+                state.metrics.observe("bilatu_research_duration_seconds", searched - start, phase="search")
         wanted, unwanted = options.get("include_domains"), options.get("exclude_domains")
 
         def on_site(url):
             return (not wanted or host_matches(url, wanted)) and not (unwanted and host_matches(url, unwanted))
         pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline, on_site)
+        failures += bad
         size = sum(len(page.markdown or page.raw) for _, page in pages)
         out = await off_loop(size, _bundle, pages, failures, sources, query, budget)
         state.metrics.observe("bilatu_research_duration_seconds", loop.time() - searched, phase="read")
@@ -199,6 +261,10 @@ def _bundle(pages, failures, sources, query, budget):
                 "partial": page.partial}
         if page.landed and page.landed != url:
             item["landed"] = page.landed
+        if page.note:
+            item["note"] = page.note[:200]
+        if row.get("published_at"):
+            item.update((name, row[name]) for name in ("published_at", "date_source") if row.get(name))
         free = budget - _size(out)
         room = min(free, max(384, free // remaining)) - _size(item) - 4
         passage = _passage(page, query, room) if room > 0 else {}

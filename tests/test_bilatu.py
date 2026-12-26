@@ -494,7 +494,7 @@ async def test_mcp_fetch_excerpt(monkeypatch):
     args = {"url": page.url}
     plain = json.loads((await mcp.call_tool("fetch", args)).content[0].text)
     assert plain == {"url": page.url, "ok": True, "via": "", "status": 0,
-                     "markdown": server._clip(page.markdown, 180)}
+                     "markdown": server._clip(page.markdown, 180), "next_offset": 180}
     focused = json.loads((await mcp.call_tool("fetch", dict(args, query="quartz", max_chars=140))).content[0].text)
     assert focused["title"] == "Guide" and focused["excerpt"]["mode"] == "query"
     assert "Answer" in focused["markdown"] and len(focused["markdown"]) <= 140
