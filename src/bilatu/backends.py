@@ -375,6 +375,12 @@ class SearXNG:
         return search_rows(r.json(), "engines")
 
 
+def _invalid_reply(url: str, reader: str, status: int) -> Page:
+    """Without a reader response object, the HTTP status belongs only to the reader."""
+    reason = BACKEND_BUSY if status in (429, 503) else BACKEND_UNAVAILABLE
+    return Page(url, error=f"{reader} answered {status}", reason=reason)
+
+
 class Crw:
     def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
         self.base, self.client = base.rstrip("/"), client
@@ -393,7 +399,9 @@ class Crw:
         try:
             d = r.json()
         except ValueError:
-            return Page(url, status=r.status_code, error=f"crw answered {r.status_code}")
+            return _invalid_reply(url, "crw", r.status_code)
+        if not isinstance(d, dict):
+            return _invalid_reply(url, "crw", r.status_code)
         data = d.get("data") or {}
         meta = data.get("metadata") or {}
         error = "" if d.get("success", r.is_success) else _scrub(str(d.get("error") or f"crw answered {r.status_code}"))
@@ -573,10 +581,10 @@ class Trawl:
         try:
             d = json.loads(answer)
         except ValueError:
-            return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
+            return _invalid_reply(url, "trawl", r.status_code)
         del answer
         if not isinstance(d, dict):
-            return Page(url, status=r.status_code, error=f"trawl answered {r.status_code}")
+            return _invalid_reply(url, "trawl", r.status_code)
         html = d.get("html") or d.get("content") or ""
         # A pool-saturated trawl (429) answers with FlareSolverr's envelope, {"status": "error", ...}:
         # a failed step like any other, so the next tool or lane gets its turn.

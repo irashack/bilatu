@@ -7,9 +7,10 @@ import pytest
 
 from bilatu import server
 from bilatu.backends import BACKEND_BUSY, RETRYABLE, SITE_BLOCKED, TIMEOUT, BACKEND_UNAVAILABLE, FAILED
+from bilatu.config import Lane
 from bilatu.fetcher import Fetcher, summarize
 
-from test_bilatu import cfg, crw_blocked, make_client, transport, trawl_fail
+from test_bilatu import cfg, crw_blocked, crw_ok, make_client, transport, trawl_fail
 from test_lanes import trawl_saturated
 
 URL = "https://en.wikipedia.org/wiki/Trawling"
@@ -78,3 +79,26 @@ def test_skill_names_every_retryable_reason():
     for reason in sorted(RETRYABLE):
         assert f"`{reason}`" in skill
     assert "retryable: true" in server.INSTRUCTIONS
+
+
+@pytest.mark.parametrize("tool", ["crw", "trawl"])
+@pytest.mark.parametrize("status, reason", [(404, BACKEND_UNAVAILABLE), (410, BACKEND_UNAVAILABLE),
+                                            (429, BACKEND_BUSY), (503, BACKEND_BUSY)])
+async def test_plain_reader_error_has_no_site_status(tool, status, reason):
+    lane = Lane("one", **{tool: "http://reader"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(status, text="error"))) as c:
+        page = await Fetcher(cfg(lanes=(lane,)), c).fetch(URL)
+    assert page.status == 0 and page.reason == reason and not page.blocked
+
+
+def test_plain_reader_404_keeps_tracking_on_a_working_lane(tmp_path, monkeypatch):
+    routes = {("pia-crw", "/v1/scrape"): crw_ok(), ("nord-crw", "/v1/scrape"): crw_ok()}
+    body = {"url": URL, "formats": ["changeTracking"]}
+    with make_client(tmp_path, monkeypatch, routes, tokens=False) as client:
+        def track():
+            return client.post("/v2/scrape", json=body).json()["data"]["changeTracking"]["changeStatus"]
+
+        assert track() == "new"
+        routes["pia-crw", "/v1/scrape"] = lambda r: httpx.Response(404, text="no route")
+        routes["pia-trawl", "/scrape"] = lambda r: httpx.Response(410, text="gone")
+        assert track() == "same"
