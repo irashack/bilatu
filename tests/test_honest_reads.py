@@ -163,6 +163,23 @@ async def test_research_reads_known_urls_without_searching():
     await state.client.aclose()
 
 
+@pytest.mark.parametrize("args", [{"max_chars": 0}, {"max_chars": -1}, {"offset": -1}])
+@pytest.mark.parametrize("name", ["fetch", "browse_read"])
+async def test_invalid_read_window_fails_before_reading(name, args):
+    from unittest.mock import Mock
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    mcp, state = build(cfg())
+    state.fetcher.fetch = AsyncMock(return_value=Page("https://docs.example/", markdown="test"))
+    state.camofox = Mock(side_effect=AssertionError("opened browser"))
+    target = {"url": "https://docs.example/"} if name == "fetch" else {"tab_id": "t1"}
+    async with state.client:
+        with pytest.raises(ToolError, match="max_chars must be positive|offset must be nonnegative"):
+            await mcp.call_tool(name, {**target, **args})
+    state.fetcher.fetch.assert_not_awaited()
+    state.camofox.assert_not_called()
+
+
 def test_rest_fetch_offset_and_links(tmp_path, monkeypatch):
     from test_bilatu import crw_ok, make_client
     text = "# Doc\n\nSee [the guide](/guide).\n\n" + "Some words here. " * 50
@@ -177,6 +194,9 @@ def test_rest_fetch_offset_and_links(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text,phrase,status", [
     ("It costs 30.5 dollars.", "30.", "absent"), ("It costs 30.", "costs 30.", "found"),
     ("It was -30 degrees.", "30 degrees", "absent"), ("It was -30 degrees.", "-30 degrees", "found"),
+    ("It was **-30** degrees.", "30 degrees", "absent"), ("temp=-30", "30", "absent"),
+    ("|-30|", "30", "absent"), ("**−30**", "-30", "found"), ("-**30**", "30", "absent"),
+    ("**3**-30", "30", "found"), ("10%-30%", "30%", "found"), ("(5)-30", "30", "found"),
     ("Pages 3-30 only.", "30", "found"), ("On 2026-12-26.", "26", "found"),
     ("The limit is **30**.", "limit is 30.", "found"), ("Note * this", "* this", "found")])
 def test_numbers_signs_and_marks(text, phrase, status):

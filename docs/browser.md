@@ -53,7 +53,7 @@ dialog, clicking without effect and closing both returned 76,937 characters befo
 | `browse_act(tab_id, "wait", wait_for="…")` | Only wait. |
 | `browse_snapshot(tab_id, find="…")` | The lines holding a text, with their refs and the lines that hold them (at most 20 matches). |
 | `browse_snapshot(tab_id, offset=…)` | The next part of a long snapshot, from `next_offset`. |
-| `browse_read(tab_id, query="…", max_chars=…)` | The tab's page as Markdown, with `fetch`'s `toc`, `section` and `must_contain`. No refs or link addresses. |
+| `browse_read(tab_id, query="…", max_chars=…)` | The tab's page as Markdown, with `fetch`'s `toc`, `section` and `must_contain`. Pass its `next_offset` as `offset` to continue the Markdown. No refs or link addresses. |
 | `browse_screenshot(tab_id)` | A chart, map or layout whose meaning is visual. |
 
 `max_chars` limits what `browse_open`, `browse_act` and `browse_snapshot` return. `browse_close` fails

@@ -518,6 +518,12 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         text, info = excerpt(page.markdown or page.raw, query, limit, page.title)
         return {"markdown": text, "excerpt": info, **({"title": page.title} if page.title else {})}
 
+    def check_window(max_chars: int | None, offset: int | None) -> None:
+        if max_chars is not None and max_chars <= 0:
+            raise ToolError("max_chars must be positive")
+        if offset is not None and offset < 0:
+            raise ToolError("offset must be nonnegative")
+
     def view_fields(page, query: str, max_chars: int | None, toc: bool, section: str,
                     must_contain: list[str], whole: int, offset: int | None = None,
                     include_links: bool = False) -> dict:
@@ -598,6 +604,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
     async def fetch(url: str, fresh: bool = False, max_chars: int | None = None, query: str = "",
                     toc: bool = False, section: str = "", must_contain: list[str] | None = None,
                     offset: int | None = None, include_links: bool = False) -> dict:
+        check_window(max_chars, offset)
         try:
             page = await state.fetcher.fetch(url, fresh=fresh)
         except TargetRefused as exc:
@@ -888,11 +895,13 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
 
     @mcp.tool(annotations=READS, description="Read the page a browser tab is on as markdown, after the clicks that brought it there "
                           "(a chosen version, an opened section, more results loaded). Takes fetch's `query`, "
-                          "`max_chars`, `toc`, `section` and `must_contain`. Far shorter than a snapshot, but without "
+                          "`max_chars`, `toc`, `section` and `must_contain`. Pass the returned `next_offset` as "
+                          "`offset` to continue the Markdown. Far shorter than a snapshot, but without "
                           "element refs or link addresses.")
     async def browse_read(tab_id: str, query: str = "", max_chars: int | None = None, toc: bool = False,
                           section: str = "", must_contain: list[str] | None = None,
-                          ctx: Context | None = None) -> dict:
+                          offset: int | None = None, ctx: Context | None = None) -> dict:
+        check_window(max_chars, offset)
         cam = state.camofox(browser_user(ctx))
         async with state.tab_lock(cam.user, tab_id):
             tab = await look(cam, tab_id)
@@ -901,7 +910,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         def read() -> dict:
             page = Page(tab.url, markdown=tidy(snapshot_markdown(tab.text)), title=title, partial=not tab.whole)
             return view_fields(page, query, max_chars, toc, section, list(must_contain or []),
-                               min(30000, cfg.max_chars))
+                               min(30000, cfg.max_chars), offset)
         return {"tab_id": tab_id, "url": tab.url, **await off_loop(len(tab.text), read)}
 
     @mcp.tool(annotations=READS, description="A PNG screenshot of a tab, for a chart, map or layout whose meaning is visual. To see "
