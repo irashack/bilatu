@@ -220,7 +220,7 @@ class Firecrawl:
     async def body_of(request: Request) -> dict:
         try:
             body = await request.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise FirecrawlError(400, "the body must be a JSON object")
         if not isinstance(body, dict):
             raise FirecrawlError(400, "the body must be a JSON object")
