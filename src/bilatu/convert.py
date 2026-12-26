@@ -145,7 +145,13 @@ async def _in_child(job: bytes) -> dict:
         raise
     if proc.returncode != 0:
         raise ConversionFailed("the page could not be converted")
-    return json.loads(out)          # plain data: the child has read a page's text
+    try:
+        changed = json.loads(out)       # plain data: the child has read a page's text
+    except ValueError:
+        changed = None
+    if not isinstance(changed, dict):
+        raise ConversionFailed("the page could not be converted")
+    return changed
 
 
 def main() -> None:

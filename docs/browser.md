@@ -56,5 +56,9 @@ dialog, clicking without effect and closing both returned 76,937 characters befo
 | `browse_read(tab_id, query="…", max_chars=…)` | The tab's page as Markdown, with `fetch`'s `toc`, `section` and `must_contain`. Pass its `next_offset` as `offset` to continue the Markdown. No refs or link addresses. |
 | `browse_screenshot(tab_id)` | A chart, map or layout whose meaning is visual. |
 
+A snapshot comes between two marker lines with the same random mark, so that text of the page cannot
+pass for Bilatu's own; notes such as `next_offset` follow after the second. Offsets count the
+snapshot's characters, without the markers.
+
 `max_chars` limits what `browse_open`, `browse_act` and `browse_snapshot` return. `browse_close` fails
 when the browser did not close the tab.
