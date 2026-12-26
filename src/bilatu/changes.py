@@ -190,7 +190,8 @@ class Snapshots:
         if status in GONE:
             # Gone now: removed if it was there before, and the baseline stays what it was.
             out["changeStatus"] = "removed" if previous and not previous.get("gone") else ("same" if previous else "new")
-            self.put(key, {"at": now, "markdown": previous["markdown"] if previous else "", "gone": True}, owner)
+            self.put(key, {"at": now, "markdown": previous["markdown"] if previous else "",
+                           "truncated": bool(previous and previous.get("truncated")), "gone": True}, owner)
             return out
         # The whole page decides "same" or "changed" (its hash); only the kept copy, which the
         # next diff is made from, is bounded by max_chars.

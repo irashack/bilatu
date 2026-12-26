@@ -172,3 +172,41 @@ def test_a_tracked_page_that_now_answers_410_is_removed(tmp_path, monkeypatch, g
         # Untracked, the same page is a failure that says the page is gone, not "blocked".
         plain = c.post("/v2/scrape", json={"url": "https://shop.example/old", "maxAge": 0}, headers=auth)
         assert plain.status_code == 502 and "gone" in plain.text
+
+
+def test_tracking_keeps_the_baseline_when_answers_fail(tmp_path, monkeypatch):
+    from bilatu import stackexchange
+    from test_routes import ANSWERS, QUESTION, crw_by_url
+
+    answers = stackexchange.answers_api("stackoverflow", "231767")
+    pages = {stackexchange.question_api("stackoverflow", "231767"): json.dumps(QUESTION),
+             answers: json.dumps(ANSWERS)}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    body = {"url": "https://stackoverflow.com/questions/231767/x", "formats": ["changeTracking"]}
+    routes = {(host, "/v1/scrape"): crw_by_url(pages) for host in ("pia-crw", "nord-crw")}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        # The capped answer list is partial but still a valid baseline.
+        first = c.post("/v2/scrape", json=body, headers=auth)
+        assert first.json()["data"]["changeTracking"]["changeStatus"] == "new"
+        del pages[answers]
+        failed = c.post("/v2/scrape", json=body, headers=auth)
+        assert failed.status_code == 503 and failed.headers["retry-after"] == "30"
+        plain = c.post("/v2/scrape", json={"url": body["url"], "maxAge": 0}, headers=auth)
+        assert plain.status_code == 200 and "Bite code" not in plain.json()["data"]["markdown"]
+        pages[answers] = json.dumps(ANSWERS)
+        restored = c.post("/v2/scrape", json=body, headers=auth)
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["data"]["changeTracking"]["changeStatus"] == "same"
+
+
+@pytest.mark.parametrize("removed", [1, 2])
+def test_restored_page_diff_remembers_truncation(removed):
+    snaps = Snapshots(None, 5)
+    opts = {"modes": ["git-diff"]}
+    url = "https://shop.example/item"
+    snaps.track("t", url, "price: $12", 200, opts)
+    for _ in range(removed):
+        snaps.track("t", url, "", 410, opts)
+    restored = snaps.track("t", url, "price", 200, opts)
+    assert restored["changeStatus"] == "changed" and restored["diff"]["text"] == ""
+    assert restored["diffIncomplete"] is True
