@@ -675,7 +675,7 @@ class Fetcher:
             return Page(url, error=f"the browser could not load it ({landed.split('?')[0] or 'no URL'})")
         page = Page(url, status=200, markdown=snapshot_markdown(snap), via="camofox/browser", landed=landed,
                     partial=not complete, interrupted=not complete)
-        title = re.search(r'(?m)^\s*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
+        title = re.search(r'(?m)^[ \t]*- heading "((?:[^"\\]|\\.)*)" \[level=1\]', snap)
         page.title = title.group(1) if title else ""
         if view := pdfview.from_text(snap):
             return pdf_fragment(page, view)

@@ -18,6 +18,8 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from .markup import TAG, elements
+
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PLAYER = re.compile(r"ytInitialPlayerResponse\s*=\s*\{")
@@ -130,13 +132,12 @@ def segments(body: str) -> list[tuple[float, str]]:
             if words:
                 out.append((float(ev.get("tStartMs") or 0) / 1000, words))
         return out
-    for m in re.finditer(r'<(text|p)\b([^>]*)>(.*?)</\1>', body, re.S):
-        attrs = m.group(2)
+    for tag, attrs, inner in elements(body, "text", "p"):
         start = re.search(r'\b(?:start|t)="([\d.]+)"', attrs)
         seconds = float(start.group(1)) if start else 0.0
-        if m.group(1) == "p":
+        if tag == "p":
             seconds /= 1000
-        words = " ".join(html.unescape(re.sub(r"<[^>]+>", "", m.group(3))).split())
+        words = " ".join(html.unescape(TAG.sub("", inner)).split())
         if words:
             out.append((seconds, words))
     return out

@@ -26,6 +26,8 @@ PDF_INCOMPLETE = "pdf_incomplete"
 # Characters above which a child process does the work. Raw mode only judges the page, ten times faster.
 INLINE_MAX = 200_000
 INLINE_MAX_RAW = 2_000_000
+# Tags take longer than text: a page with more of them is large, however few its characters.
+INLINE_MAX_TAGS = 10_000
 # Address space of one child. A 12 MB page needs about 300 MiB.
 MEMORY_LIMIT = 768 * 1024 * 1024
 # The children running at once: this many, and this many characters between them. One page alone always runs.
@@ -105,7 +107,9 @@ class Converter:
 
     async def prepare(self, page: Page, raw: bool, rendered: bool, min_chars: int) -> Page:
         size = len(page.raw) + len(page.markdown)
-        if page.blocked or page.error or size <= (INLINE_MAX_RAW if raw else INLINE_MAX):
+        small = size <= INLINE_MAX_RAW if raw else (
+            size <= INLINE_MAX and page.raw.count("<") <= INLINE_MAX_TAGS)
+        if page.blocked or page.error or small:
             try:
                 return prepare(page, raw, rendered, min_chars)
             except RecursionError:
