@@ -463,7 +463,8 @@ class Fetcher:
     # --- site routes: a site's own structured view, before the page itself -------------------
 
     async def _lane_raw(self, url: str, site: str, deadline: float, tried: list[str], label: str,
-                        lanes: int = 9, *, continuation: bool = False) -> tuple[Page, Lane] | None:
+                        lanes: int = 9, *, continuation: bool = False,
+                        accept_empty: bool = False) -> tuple[Page, Lane] | None:
         """`url` as sent, through the first `lanes` crws that answer it (remembered lane first)."""
         for i, lane in enumerate(self._ordered_lanes(site, "crw")[:lanes]):
             left = deadline - time.monotonic()
@@ -479,6 +480,10 @@ class Fetcher:
             if page.ok:
                 return page, lane
             tried.append(f"{lane.name}/crw ({label}): {page.error or 'empty page'}"[:160])
+            # The general page judge rejects empty bodies. A successful empty caption
+            # response is still an answer, unlike a backend failure or a timeout.
+            if accept_empty and 200 <= page.status < 300 and page.blocked and not (page.raw or page.markdown):
+                return page, lane
         return None
 
     async def _stackexchange(self, url: str, site: str, deadline: float, tried: list[str]):
@@ -493,6 +498,7 @@ class Fetcher:
                 tried.append("Stack Exchange API: no such question, reading the page")
             return None
         page, lane = got
+        interrupted = False
         answers: list[dict] = []
         note = "the question and its answers by votes, from the Stack Exchange API"
         if question[0].get("answer_count"):
@@ -500,12 +506,13 @@ class Fetcher:
                                         "Stack Exchange answers", lanes=1, continuation=True)
             found = stackexchange.items(more[0].raw or more[0].markdown) if more else None
             if found is None:
+                interrupted = True
                 note = "the question from the Stack Exchange API; its answers could not be read"
             answers = found or []
         tried.append(f"{lane.name}/crw: ok (Stack Exchange API)")
         out = Page(url, status=200, markdown=stackexchange.markdown(question[0], answers), via=page.via,
                    title=html.unescape(str(question[0].get("title") or "")), note=note,
-                   partial=len(answers) < int(question[0].get("answer_count") or 0))
+                   partial=len(answers) < int(question[0].get("answer_count") or 0), interrupted=interrupted)
         return out, lane
 
     async def _youtube(self, url: str, site: str, deadline: float, tried: list[str]):
@@ -522,12 +529,15 @@ class Fetcher:
         track = youtube.pick(found)
         segs: list[tuple[float, str]] = []
         why = "the video has no captions" if not found else ""
+        interrupted = False
         how = "lanes"
         if track and (turl := youtube.track_url(track["url"])):
-            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1, continuation=True)
+            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1,
+                                       continuation=True, accept_empty=True)
+            interrupted = cap is None
             segs = youtube.segments(cap[0].raw or cap[0].markdown) if cap else []
             if not segs:
-                why = "YouTube sent the caption track empty"
+                why = "the caption request failed" if interrupted else "YouTube sent the caption track empty"
         if track and not segs and self.cfg.camofox and deadline - time.monotonic() > 10:
             try:
                 b_track, b_segs, b_why = await self._youtube_browser_attempt(vid, deadline)
@@ -538,6 +548,8 @@ class Fetcher:
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 b_track, b_segs, b_why = None, [], _scrub(f"the browser failed ({type(exc).__name__})")
             tried.append(f"camofox/youtube: {'ok' if b_segs else b_why}"[:160])
+            if b_track:
+                interrupted = False
             if b_segs:
                 track, segs, how = b_track, b_segs, "browser"
             else:
@@ -548,7 +560,7 @@ class Fetcher:
                 + ("; the captions are automatic, so names and numbers may be wrong" if track and track["asr"] else "")
                 if segs else f"description only: {why}")
         return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=page.via,
-                    title=title, note=note, partial=not segs), lane
+                    title=title, note=note, partial=not segs, interrupted=interrupted), lane
 
     async def _youtube_browser_attempt(self, vid: str, deadline: float):
         result = None
@@ -578,8 +590,10 @@ class Fetcher:
                     status = str(res.get("status") or res.get("http") or "")[:40]
                     return None, [], f"YouTube's player API listed no captions ({status})"
                 body = await cam.evaluate(tab, youtube.browser_track_js(track["url"]), 20000)
-                text = body.get("body") if isinstance(body, dict) else ""
-                segs = youtube.segments(text if isinstance(text, str) else "")
+                if (not isinstance(body, dict) or body.get("http") not in range(200, 300)
+                        or not isinstance(body.get("body"), str)):
+                    return None, [], "the browser caption request failed"
+                segs = youtube.segments(body["body"])
                 return track, segs, "" if segs else "YouTube sent the caption track empty in the browser too"
             finally:
                 await asyncio.shield(cam._close_quietly(tab))
