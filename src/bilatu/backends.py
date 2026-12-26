@@ -381,6 +381,11 @@ def _invalid_reply(url: str, reader: str, status: int) -> Page:
     return Page(url, error=f"{reader} answered {status}", reason=reason)
 
 
+def readable_crawl_page(page: dict, min_chars: int) -> bool:
+    """A custom error page may have enough readable text to pass the content checks."""
+    return page["status"] not in GONE_STATUS and not judge(page["status"], page["markdown"], min_chars=min_chars)
+
+
 class Crw:
     def __init__(self, base: str, client: httpx.AsyncClient, key: str | None = None):
         self.base, self.client = base.rstrip("/"), client
@@ -445,7 +450,7 @@ class Crw:
                         poll_seconds: float = 120) -> tuple[str, list[dict]]:
         """(crw's final status, or "timeout" when polling ran out, and the pages so far). Each page
         has `url` (where the crawl asked), `landed` (where it ended, after redirects) and
-        `markdown`. Cancelling the caller cancels crw's job too."""
+        `status` and `markdown`. Cancelling the caller cancels crw's job too."""
         import asyncio
         r = await self.client.post(f"{self.base}/v1/crawl", headers=self.headers, json={
             "url": url, "limit": limit, "maxDepth": depth,
@@ -483,6 +488,7 @@ class Crw:
             meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
             source = str(meta.get("sourceURL") or meta.get("url") or "")
             pages.append({"url": source, "landed": str(meta.get("url") or source),
+                          "status": _int(meta.get("statusCode")) or _int(meta.get("status_code")) or 200,
                           "markdown": str(p.get("markdown") or "")})
         return status, pages
 

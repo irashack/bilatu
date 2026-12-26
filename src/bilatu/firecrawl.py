@@ -26,7 +26,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import BACKEND_BUSY, GONE, TIMEOUT, Crw, html_title, judge
+from .backends import BACKEND_BUSY, GONE, TIMEOUT, Crw, html_title, readable_crawl_page
 from .convert import off_loop
 from .excerpt import excerpt
 from .fetcher import PDF_UNREAD
@@ -530,7 +530,7 @@ class Firecrawl:
                         await check_landing(p["landed"], self.cfg.allow_private_targets)
                     except TargetRefused:
                         continue
-                    if judge(200, p["markdown"], min_chars=self.cfg.min_content_chars):
+                    if not readable_crawl_page(p, self.cfg.min_content_chars):
                         continue
                     markdown = p["markdown"][:budget]
                     doc: dict = {}
@@ -539,7 +539,7 @@ class Firecrawl:
                     if "links" in formats:
                         doc["links"] = links_of(markdown, "", p["landed"])
                     doc["metadata"] = {"title": title_of(markdown, ""), "sourceURL": p["url"],
-                                       "url": p["landed"], "statusCode": 200}
+                                       "url": p["landed"], "statusCode": p["status"]}
                     job.data.append(doc)
                 if status == "completed":
                     job.end("completed")
