@@ -634,3 +634,22 @@ async def test_a_row_across_two_windows_is_checked_whole():
     with pytest.raises(ToolError, match="no element"):
         await call("browse_act", tab_id="t1", action="click", ref=delete)
     assert b.acts == []
+
+
+async def test_automatic_snapshots_join_split_lines_and_count_reddit_comments_once():
+    from bilatu import reddit
+    from bilatu.backends import Camofox
+
+    text = ('- heading "Post Title: Example" [level=1]\n- button "4 Go to comments"\n'
+            + "".join(f'- article "Comment from {name} 1 year ago":\n  - paragraph: {name} says hello.\n'
+                      for name in ("Alice", "Bob", "Carol")))
+    browser = Browser(text, limit=170)
+    browser.TAIL = len(text) - text.index('- article "Comment from Carol')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(browser.handle)) as client:
+        cam = Camofox("http://camofox", client)
+        snap, url, complete = await cam.snapshot_all("t1")
+        prefix, _, short = await cam.snapshot_all("t1", pages=1)
+    thread = reddit.parse(snap)
+    assert thread.count() == 3 and thread.partial()
+    assert complete and url == browser.url and snap == text
+    assert not short and prefix == text[:browser.limit - browser.TAIL]
