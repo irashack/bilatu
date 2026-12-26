@@ -216,7 +216,8 @@ class Tavily:
 
         n = max(1, len(rows))
         results = [{"title": r["title"], "url": r["url"], "content": r["snippet"],
-                    "score": round(r.get("score", 1.0 - i / (n + 1)), 4), "raw_content": None}
+                    "score": round(r.get("score", 1.0 - i / (n + 1)), 4), "raw_content": None,
+                    "content_source": "snippet"}
                    for i, r in enumerate(rows)]
         if body.get("include_favicon"):
             for r in results:
@@ -238,7 +239,7 @@ class Tavily:
                     picked = await best_chunks(self.state.reranker, text, query, chunks_per_source,
                                                self.cfg.rerank_timeout)
                     if picked:
-                        r["content"] = " [...] ".join(picked)
+                        r["content"], r["content_source"] = " [...] ".join(picked), "page"
                 if raw_mode:
                     r["raw_content"] = text
             await asyncio.gather(*(enrich(r) for r in results))

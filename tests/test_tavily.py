@@ -87,12 +87,13 @@ def test_tavily_client_search(base_url):
     assert r["query"] == "hedgehog diet" and r["answer"] is None and r["images"] == []
     assert [x["url"] for x in r["results"]] == ["https://en.wikipedia.org/wiki/Hedgehog", "https://www.hedgehogs.example/diet"]
     assert r["results"][0]["content"] == "spiny" and r["results"][0]["score"] > r["results"][1]["score"]
-    assert isinstance(r["response_time"], float)
+    assert isinstance(r["response_time"], float) and r["results"][0]["content_source"] == "snippet"
 
     r = client.search("hedgehog", search_depth="advanced", include_raw_content="markdown", max_results=1,
                       exclude_domains=["pinterest.com"], include_favicon=True)
     hit = r["results"][0]
     assert hit["raw_content"] == PAGE and "beetles" in hit["content"] and "Navigation" not in hit["content"]
+    assert hit["content_source"] == "page"
     assert hit["favicon"] == "https://en.wikipedia.org/favicon.ico"
 
     r = client.search("hedgehog", include_domains=["hedgehogs.example"])

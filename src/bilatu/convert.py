@@ -15,7 +15,7 @@ import re
 import sys
 
 from . import boilerplate, pdfview
-from .backends import FAILED, GONE, GONE_STATUS, Page, html_text, judge, not_html, readable_chars
+from .backends import FAILED, GONE, GONE_STATUS, Page, judge, not_html, readable_chars, teaser
 from .htmlmd import html_markdown
 from .tidy import tidy
 
@@ -59,6 +59,9 @@ def judged(page: Page, raw: bool, min_chars: int) -> Page:
             page.reason = "needs_render"
     elif not raw and page.markdown and not not_html(page.content_type, page.markdown, page.raw):
         page.markdown = boilerplate.strip(page.markdown)
+        if teaser(page.markdown):
+            page.partial = page.paywalled = True
+            page.note = page.note or "the start only: the site asks for a subscription or an account for the rest"
     return page
 
 
@@ -81,7 +84,7 @@ def prepare(page: Page, raw: bool, rendered: bool, min_chars: int) -> Page:
     if not raw and page.raw and not page.markdown:
         page.markdown = html_markdown(page.raw)
         if rendered and (chars := readable_chars(page.markdown)) < 200:
-            plain = html_text(page.raw)
+            plain = html_markdown(page.raw, everything=True)
             if readable_chars(plain) > chars:
                 page.markdown = plain
     if not raw and not page.blocked and not page.error:

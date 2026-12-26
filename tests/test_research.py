@@ -12,7 +12,7 @@ async def test_research_mcp_budget_order_and_dedup():
     urls = ["https://a.example/guide", "https://b.example/guide"]
     state.search = AsyncMock(return_value=[{"url": url} for url in [*urls, *urls]])
     async def read(url, **kw):
-        return Page(url, markdown="# Locks\n\nWAL uses a single writer.\n\n" + "Other text. " * 500,
+        return Page(url, markdown="# Locks\n\nWAL uses a single writer.\n\n" + f"Other text at {url}. " * 300,
                     partial=url == urls[1])
     state.fetcher.fetch = AsyncMock(side_effect=read)
     result = await mcp.call_tool("research", {"query": "WAL writer", "sources": 3, "max_chars": 1200,

@@ -44,6 +44,20 @@ class FetchAttempts:
 _attempts: ContextVar[FetchAttempts] = ContextVar("fetch_attempts")
 
 
+OWN_TEXT = "the page's own text"
+
+
+def ordinary(page: Page, raw: bool) -> Page:
+    """A video or a thread that its own reader could not read, so this is the page's text only."""
+    urls = [page.url, page.landed]      # a short link lands on the video or the thread
+    missing = ("the video's transcript" if any(map(youtube.video_id, urls))
+               else "some or all of the thread's comments" if any(map(reddit.thread_url, urls)) else "")
+    if missing and not raw:
+        page.partial = True
+        page.note = "; ".join(filter(None, (page.note, f"{OWN_TEXT}: {missing} could not be read")))
+    return page
+
+
 class Fetcher:
     def __init__(self, cfg: Config, client: httpx.AsyncClient, metrics: Metrics | None = None):
         self.cfg = cfg
@@ -124,8 +138,10 @@ class Fetcher:
         try:
             better = sites.rewrite(url)
             page = await self._fetch(better, raw, fresh, expires, limit, deadline is not None)
-            if better != url and page.ok and not page.note:
-                page.note = f"read from {better} (the address asked for asks for a login)"
+            if better != url and page.ok and (not page.note or page.note.startswith(OWN_TEXT)):
+                # A copy: the cache may hold this very page.
+                page = dataclasses.replace(page, note="; ".join(filter(None, (
+                    f"read from {better} (the address asked for asks for a login)", page.note))))
             outcome, reason = metric_outcome(page)
             return page
         except TargetRefused:
@@ -267,7 +283,7 @@ class Fetcher:
                 browsed = True
                 page = await self._try_browser(url, tried, deadline, remembered=True)
                 if page.ok:
-                    return self._browser_success(page, key, site, tried)
+                    return self._browser_success(ordinary(page, raw), key, site, tried)
                 causes.append(step_cause(page))
                 if page.reason in PDF_UNREAD:
                     steps = pdf_unread(page, steps)
@@ -309,7 +325,7 @@ class Fetcher:
                 if not page.ok:
                     causes.append(step_cause(page))
                 if page.ok:
-                    return self._success(page, lane, key, site, tried, tool)
+                    return self._success(ordinary(page, raw), lane, key, site, tried, tool)
                 if page.reason == "pdf_scanned":
                     # Every tool would download the same page images: OCR them instead.
                     break
@@ -334,7 +350,7 @@ class Fetcher:
                     and self.cfg.camofox and self.cfg.render_renderer):
                 page = await self._try_browser(url, tried, deadline)
                 if page.ok:
-                    return self._browser_success(page, key, site, tried)
+                    return self._browser_success(ordinary(page, raw), key, site, tried)
                 causes.append(step_cause(page))
                 if page.reason in PDF_UNREAD:
                     unread = page
@@ -529,6 +545,7 @@ class Fetcher:
         tried.append(f"{lane.name}/crw: ok (YouTube player response{', transcript' if segs else ''})")
         title = str((player.get("videoDetails") or {}).get("title") or "")
         note = ("description and transcript" + (" (captions read in the browser)" if how == "browser" else "")
+                + ("; the captions are automatic, so names and numbers may be wrong" if track and track["asr"] else "")
                 if segs else f"description only: {why}")
         return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=page.via,
                     title=title, note=note, partial=not segs), lane
