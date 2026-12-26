@@ -8,10 +8,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator
 
-# A Markdown image, and a link's target with the bracket before it.
-IMAGE = re.compile(r"!\[[^\[\]]*\]\([^)\]]*\)")
-TARGET = re.compile(r"\]\([^)\]]*\)")
-LINK = re.compile(r"\[([^\[\]]*)\]\([^)\]]*\)")
+# A Markdown image, and a link's target with the bracket before it. An address may hold brackets
+# ("?filter[lang]=en"), but not the start of another target.
+DESTINATION = r"\]\((?:[^)\]]|\](?!\())*+\)"
+IMAGE = re.compile(r"!\[[^\[\]]*" + DESTINATION)
+TARGET = re.compile(DESTINATION)
+LINK = re.compile(r"\[([^\[\]]*)" + DESTINATION)
 TAG = re.compile(r"<[^<>]+>")
 URL = re.compile(r"https?://\S+")
 

@@ -24,7 +24,7 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from .excerpt import STOPWORDS, _lines, _tokens
+from .excerpt import LINE, STOPWORDS, _lines, _tokens
 
 MAX_PHRASES = 8
 MAX_PHRASE_CHARS = 200
@@ -49,8 +49,7 @@ def sections(markdown: str) -> list[Section]:
     heads: list[tuple[int, int, str]] = []
     for pos, _, heading in _lines(markdown):
         if heading:
-            end = markdown.find("\n", pos)
-            line = markdown[pos:end if end >= 0 else len(markdown)].strip()
+            line = LINE.match(markdown, pos)[0].strip()
             level = len(line) - len(line.lstrip("#"))
             heads.append((pos, level, line.lstrip("#").strip()))
     out: list[Section] = []

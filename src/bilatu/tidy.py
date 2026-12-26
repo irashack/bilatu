@@ -58,13 +58,10 @@ def _lines(markdown):
         if not opener:
             result.append(line)
             continue
-        i = len(result) - 1
-        while i >= 0 and not result[i].strip():
+        i = len(result)
+        while i and (not result[i - 1].strip() or _COPY.fullmatch(result[i - 1]) or _CODE_CAPTION.fullmatch(result[i - 1])):
             i -= 1
-        while i >= 0 and (not result[i].strip() or _COPY.fullmatch(result[i]) or _CODE_CAPTION.fullmatch(result[i])):
-            if result[i].strip():
-                del result[i]
-            i -= 1
+        result[i:] = [blank for blank in result[i:] if not blank.strip()]
         marker = opener[1][0]
         size = len(opener[1]) - len(opener[1].lstrip(marker))
         close = re.compile(rf" {{0,3}}{marker}{{{size},}}[ \t]*")

@@ -17,7 +17,7 @@ AFTER = "\nomega"
 MARKDOWN = ["![", "](", "[", "[a](", "![a](", "](a ", "[a](b)\n", "`", "```\n", " ", "\t", "\n", " \n", "*", "#", "# a\n",
             "# alpha\n", "## related\n- a\n", "|", "| ", "|---|\n", "a{b:c}", "{", "a{", "(", "<", "&", "- ", "1", "1,", "1. ",
             "https://a ", "> ", "a ", "a", "a.", "a-", "alpha. ", "we use cookies\n", "accept all\ncookie settings\n",
-            "loading\n", "article detail\n", "copy\n", "share ", "~~~\n"]
+            "](]", "[a](b[", "# alpha\r", "loading\n", "article detail\n", "copy\n", "share ", "~~~\n"]
 HTML = ["<body><pre>", "<body><pre></pre>", "<a ", "<a>", "<a href='", "<p>", "<p class=result__a>", "<div class='",
         "<div class=\"algo\">", "<div class=\"algo\"><a href=b>", "<b> </b>", " <!---->", "<b>", "<br>", "<li>", "<li>a",
         "<table>", "<table><tr><td>a", "<tr>", "<td>a", "<blockquote>", "<main>", "<!--", "<text>", "<p t=\"1\">",
@@ -95,6 +95,7 @@ DOCUMENTS = {
     "tables in tables": "<table><tr><td>a" * 40,
     "one long row": "<table><tr>" + "<td>a" * 4000 + "<tr><td>a" * 4000,
     "end tags alone": "<b hidden>" * 3000 + "</i>" * 5000,
+    "wrapped text": "<b><div>" * 200 + "alpha " * 30_000,
     "lists": "<ul><li><ul>" + "<b hidden>" * 3000 + "<li></li>" * 3000,
     "mains": "<main>" * 200 + "<b>a</b>" * 5000,
     "quotes": "<blockquote>" * 200 + "a<br>" * 5000,
@@ -113,6 +114,27 @@ def test_many_small_sections_and_one_long_word():
     word = "# b\n\n" + "x" * 100 + " alpha " + "y" * 60_000 + " " + "z" * 60_000
     for text in (sections, word):
         assert check(lambda s: excerpt.excerpt(s, "alpha", 60_000)[0], text) == ""
+
+
+LONG = "alpha " * 10_000
+PAGES = {
+    "long table header": "| " + LONG + "|\n|---|\n" + "| a |\n" * 10_000,
+    "table header of a chunk": "| " + "a" * 1150 + "|\n|---|\n" + "|\n" * 40_000,
+    "long heading": "# b\n\nb\n\n# c\n\nc\n\n# " + LONG * 2 + "\n\n" + ("beta " * 200 + "\n\n") * 80,
+    "copy lines and blanks": "copy\n" * 15_000 + "\n" * 60_000 + "```\na\n```\n",
+}
+
+
+@pytest.mark.parametrize("name", PAGES)
+def test_pages(name):
+    assert check(lambda s: excerpt.excerpt(s, "alpha", 500)[0], PAGES[name]) == ""
+    assert check(tidy.tidy, PAGES[name]) == ""
+
+
+def test_an_address_with_brackets_is_not_text():
+    text = "[Guide](/search?filter[lang]=en) and ![x](/i[1].png) end"
+    assert tavily._as_text(text) == "Guide and  end"
+    assert backends.readable_chars(text) == len("Guideandend")
 
 
 def test_an_excerpt_is_as_long_as_it_may_be():

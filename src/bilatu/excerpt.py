@@ -5,10 +5,17 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 
+from .markup import DESTINATION
+
 # Paragraph grouping target and BM25 saturation / length normalization.
 CHUNK_SIZE = 1200
 K1, B = 1.2, 0.75
 STOPWORDS = frozenset("a an and are as at be by for from how in is it of on or that the this to was what when where which with".split())
+# The part of a section's heading that the later parts of the section carry, and the least room a
+# table's rows get beside its header.
+INHERITED_CHARS, MIN_ROWS = 500, 300
+# One line, as str.splitlines ends it.
+LINE = re.compile("[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]*")
 HEADING = re.compile(r"^#{1,6}\s")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 TABLE_RULE = re.compile(r"[\s:|-]+")
@@ -56,11 +63,15 @@ def _table_rows(block):
         yield block
         return
     header = "\n".join(lines[:start + 2])
-    group, length = [], len(header)
+    if len(header) > CHUNK_SIZE:
+        yield block
+        return
+    room = max(CHUNK_SIZE - len(header), MIN_ROWS)
+    group, length = [], 0
     for row in lines[start + 2:]:
-        if group and length + len(row) + 1 > CHUNK_SIZE:
+        if group and length + len(row) + 1 > room:
             yield header + "\n" + "\n".join(group)
-            group, length = [], len(header)
+            group, length = [], 0
         group.append(row)
         length += len(row) + 1
     if group:
@@ -99,7 +110,7 @@ def head_tail(markdown: str, max_chars: int) -> str:
 
 
 # Preserve offsets in the visible text so the same tokens can locate a passage.
-_HIDDEN = re.compile(r"\]\([^)\]]*\)|https?://\S+", re.I)
+_HIDDEN = re.compile(DESTINATION + r"|https?://\S+", re.I)
 _WORD = re.compile(r"[^\W_]+")
 
 
@@ -161,8 +172,8 @@ def _clip_passage(text, size, query, inherited, lead):
             break
         if is_heading:
             heading_start = offset
-            heading, separator, _ = text[offset:].partition("\n")
-            before = offset + len(heading) + len(separator)
+            heading = LINE.match(text, offset)[0]
+            before = min(len(text), offset + len(heading) + 1)
     marker = "[…]"
     label = heading + "\n\n" if heading and heading not in lead.splitlines() else ""
     # Reserve both omission markers before selecting the body so the anchor survives rendering.
@@ -226,7 +237,7 @@ def _chunks(text, limit, headings):
         if len(headings) >= 3 and len(section) <= max(2000, limit // 3):
             yield Chunk(section, [headings[start]] if start in headings else [])
             continue
-        inherited = headings.get(start, "") if len(headings) >= 3 else ""
+        inherited = headings.get(start, "")[:INHERITED_CHARS] if len(headings) >= 3 else ""
         group = []
         length = 0
         for block in _blocks(section):
@@ -241,7 +252,7 @@ def _chunks(text, limit, headings):
 
 def _group(blocks, inherited):
     text = "\n\n".join(blocks)
-    titles = [text[pos:].split("\n", 1)[0] for pos, _, heading in _lines(text) if heading]
+    titles = [LINE.match(text, pos)[0] for pos, _, heading in _lines(text) if heading]
     # One additional copy for visible headings, two for a heading on an earlier chunk.
     if inherited and inherited not in titles:
         titles.extend([inherited, inherited])
@@ -277,8 +288,7 @@ def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title:
     headings = {}
     for pos, _, heading in _lines(markdown):
         if heading:
-            end = markdown.find("\n", pos)
-            headings[pos] = markdown[pos:end if end >= 0 else total].strip()
+            headings[pos] = LINE.match(markdown, pos)[0].strip()
     chunks = list(_chunks(markdown, limit, headings))
     ranked = _rank(chunks, query)
     if not ranked:
