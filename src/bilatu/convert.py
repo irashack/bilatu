@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 import pickle
 import re
@@ -144,11 +145,11 @@ async def _in_child(job: bytes) -> dict:
         raise
     if proc.returncode != 0:
         raise ConversionFailed("the page could not be converted")
-    return pickle.loads(out)
+    return json.loads(out)          # plain data: the child has read a page's text
 
 
 def main() -> None:
-    """The child: a pickled job on stdin, the page's changed fields on stdout."""
+    """The child: a pickled job on stdin, the page's changed fields on stdout, as JSON."""
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
     os.nice(5)          # the server's own work goes first
@@ -157,7 +158,7 @@ def main() -> None:
     done = prepare(page, raw, rendered, min_chars)
     changed = {f.name: value for f in dataclasses.fields(Page)
                if (value := getattr(done, f.name)) != getattr(before, f.name)}
-    sys.stdout.buffer.write(pickle.dumps(changed))
+    sys.stdout.write(json.dumps(changed))
 
 
 async def off_loop(size: int, work, *args):

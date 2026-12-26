@@ -626,6 +626,16 @@ class Trawl:
         return page
 
 
+TAB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _tab_path(tab: str) -> str:
+    """The browser API's path of a tab. Anything else in an id would name another path."""
+    if not TAB_ID.fullmatch(str(tab)):
+        raise ValueError("not a tab id")
+    return f"/tabs/{tab}"
+
+
 # Windows of 75,000 characters that whole_snapshot reads of one page.
 SNAPSHOT_WINDOWS = 6
 
@@ -668,7 +678,7 @@ class Camofox:
         if not tab:
             raise RuntimeError("camofox-browser did not return a tab")
         try:
-            await self._post(f"/tabs/{tab}/wait", {"timeout": 15000}, timeout=30)
+            await self._post(f"{_tab_path(tab)}/wait", {"timeout": 15000}, timeout=30)
         except httpx.HTTPError:
             pass
         except BaseException:
@@ -698,7 +708,7 @@ class Camofox:
         parts, url, offset = [], "", 0
         for _ in range(pages):
             try:
-                r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
+                r = await self.client.get(f"{self.base}{_tab_path(tab)}/snapshot",
                                           params={"userId": self.user, "offset": offset}, headers=self.headers,
                                           timeout=60)
                 r.raise_for_status()
@@ -728,7 +738,7 @@ class Camofox:
         """One window of the tab's snapshot: `snapshot`, the `url` it is on, its `title` when the
         backend gives one (camofox-browser does not: see title()), and `has_more` with `next_offset`
         when the snapshot goes on. `total` and `count` (characters, refs) tell two snapshots apart."""
-        r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
+        r = await self.client.get(f"{self.base}{_tab_path(tab)}/snapshot",
                                   params={"userId": self.user, "offset": offset}, headers=self.headers, timeout=60)
         r.raise_for_status()
         d = r.json()
@@ -785,14 +795,14 @@ class Camofox:
                  "navigate": "navigate", "back": "back", "forward": "forward", "refresh": "refresh"}
         if action not in paths:
             raise ValueError(f"unknown action {action!r}; one of {', '.join(paths)}")
-        await self._post(f"/tabs/{tab}/{paths[action]}", {k: v for k, v in kw.items() if v is not None})
+        await self._post(f"{_tab_path(tab)}/{paths[action]}", {k: v for k, v in kw.items() if v is not None})
         try:
-            await self._post(f"/tabs/{tab}/wait", {"timeout": 10000}, timeout=20)
+            await self._post(f"{_tab_path(tab)}/wait", {"timeout": 10000}, timeout=20)
         except httpx.HTTPError:
             pass
 
     async def screenshot(self, tab: str) -> bytes:
-        r = await self.client.get(f"{self.base}/tabs/{tab}/screenshot", params={"userId": self.user},
+        r = await self.client.get(f"{self.base}{_tab_path(tab)}/screenshot", params={"userId": self.user},
                                   headers=self.headers, timeout=60)
         r.raise_for_status()
         return r.content
@@ -802,10 +812,10 @@ class Camofox:
         answers 200 to a DELETE of a tab it does not have, so with `check` the tab is looked up
         first (GET /tabs/<id>/stats, 404 for a tab this user id does not have) and that 404 raised."""
         if check:
-            r = await self.client.get(f"{self.base}/tabs/{tab}/stats", params={"userId": self.user},
+            r = await self.client.get(f"{self.base}{_tab_path(tab)}/stats", params={"userId": self.user},
                                       headers=self.headers, timeout=30)
             r.raise_for_status()
-        r = await self.client.request("DELETE", f"{self.base}/tabs/{tab}", json={"userId": self.user},
+        r = await self.client.request("DELETE", f"{self.base}{_tab_path(tab)}", json={"userId": self.user},
                                       headers=self.headers, timeout=30)
         r.raise_for_status()
 
@@ -819,7 +829,7 @@ class Camofox:
         return " ".join(value.split())[:300] if isinstance(value, str) else ""
 
     async def evaluate(self, tab: str, expression: str, timeout_ms: int = 30000):
-        d = await self._post(f"/tabs/{tab}/evaluate", {"expression": expression, "timeout": timeout_ms},
+        d = await self._post(f"{_tab_path(tab)}/evaluate", {"expression": expression, "timeout": timeout_ms},
                              timeout=timeout_ms / 1000 + 15)
         if d.get("truncated"):
             raise RuntimeError("camofox-browser cut the result")
