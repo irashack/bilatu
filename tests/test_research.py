@@ -173,3 +173,37 @@ def test_research_delay_config(tmp_path):
                 load(path)
         path.write_text(f'{key}=0\n[[lanes]]\nname="lane"\ncrw="http://crw"')
         assert getattr(load(path), key) == 0
+
+
+async def test_known_urls_waiting_at_deadline_are_reported():
+    from bilatu.research import collect
+
+    _, state = build(cfg(research_deadline=.05))
+    urls = ["https://docs.example/a", "https://docs.example/b"]
+    started = []
+
+    async def slow(url, **kwargs):
+        started.append(url)
+        await asyncio.Future()
+
+    state.fetcher.fetch = slow
+    async with state.client:
+        data = await collect(state, "WAL", 2, 1200, urls=urls)
+    assert started == urls[:1] and data["partial"]
+    assert data["unavailable"] == [{"url": url, "reason": "timeout"} for url in urls]
+
+
+async def test_clipped_code_match_is_a_budget_miss():
+    from bilatu.research import collect
+
+    _, state = build(cfg())
+    url = "https://docs.example/config"
+    text = "```ini\n" + "setting = default\n" * 50 + "journal_mode = WAL\n```"
+    state.fetcher.fetch = AsyncMock(return_value=Page(url, markdown=text))
+    async with state.client:
+        short = await collect(state, "WAL", 1, 512, urls=[url])
+        full = await collect(state, "WAL", 1, 2000, urls=[url])
+        absent = await collect(state, "missing", 1, 512, urls=[url])
+    assert short["unavailable"] == [{"url": url, "reason": "budget"}]
+    assert "WAL" in full["sources"][0]["markdown"]
+    assert absent["unavailable"] == [{"url": url, "reason": "no_match"}]
