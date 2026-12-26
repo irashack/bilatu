@@ -33,7 +33,8 @@ from .fetcher import PDF_UNREAD
 from .htmlmd import html_markdown
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
-from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
+from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError, matching_links
+from .search import host_matches
 
 log = logging.getLogger("bilatu.firecrawl")
 
@@ -152,21 +153,6 @@ def links_of(markdown: str, raw: str, base: str) -> list[str]:
         if link.startswith(("http://", "https://")):
             seen.setdefault(link, None)
     return list(seen)
-
-
-def _host_matches(url: str, domains: list[str]) -> bool:
-    """Firecrawl's includeDomains/excludeDomains: bare names, `*.name` or URLs."""
-    try:
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    except ValueError:
-        return False
-    for d in domains:
-        d = d.lower().strip().removeprefix("*.").rstrip(".")
-        if "//" in d:
-            d = urlsplit(d).hostname or d
-        if d and (host == d or host.endswith("." + d)):
-            return True
-    return False
 
 
 def _patterns(body: dict, key: str) -> list[str]:
@@ -377,8 +363,8 @@ class Firecrawl:
         exclude = _strings(body, "excludeDomains")
 
         def keep(r: dict) -> bool:
-            return ((not include or _host_matches(r["url"], include))
-                    and not (exclude and _host_matches(r["url"], exclude)))
+            return ((not include or host_matches(r["url"], include))
+                    and not (exclude and host_matches(r["url"], exclude)))
 
         async def rows_for(kind: str) -> list[dict]:
             rows = await self.state.search(query, 30 if (include or exclude) else max(limit, 10), kind)
@@ -460,9 +446,7 @@ class Firecrawl:
             raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
         links = [u for u in found if isinstance(u, str) and u and _host_ok(u, url, subdomains, external=False)]
         if search:
-            words = re.findall(r"\w+", search)
-            score = lambda u: sum(1 for w in words if w in u.lower())
-            links = sorted((u for u in links if score(u)), key=score, reverse=True)
+            links = matching_links(links, search)
         links = links[:limit]
         return {"success": True, "links": links if version == 1 else [{"url": u} for u in links]}
 

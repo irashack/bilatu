@@ -23,6 +23,7 @@ from .convert import off_loop
 from .engines import SearchDegraded
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
+from .search import host_matches
 
 MAX_EXTRACT_URLS = 20
 FETCHES_AT_ONCE = 4
@@ -69,17 +70,6 @@ def _list(body: dict, key: str) -> list[str]:
     if not isinstance(value, list):
         raise TavilyError(400, f"{key} must be a list of strings")
     return [str(v).strip() for v in value if str(v).strip()]
-
-
-def _host_matches(url: str, domains: list[str]) -> bool:
-    host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    for d in domains:
-        d = d.lower().strip().removeprefix("*.").rstrip(".")
-        if "//" in d:
-            d = urlsplit(d).hostname or d
-        if host == d or host.endswith("." + d):
-            return True
-    return False
 
 
 def _favicon(url: str) -> str:
@@ -217,11 +207,11 @@ class Tavily:
             q += " (" + " OR ".join(f"site:{d}" for d in include) + ")"
         rows = await self.state.search(q, 30 if (include or exclude) else max(max_results, 10), kind)
         if include and not prefer:
-            rows = [r for r in rows if _host_matches(r["url"], include)]
+            rows = [r for r in rows if host_matches(r["url"], include)]
         if exclude:
-            rows = [r for r in rows if not _host_matches(r["url"], exclude)]
+            rows = [r for r in rows if not host_matches(r["url"], exclude)]
         if include and prefer:
-            rows = sorted(rows, key=lambda r: 0 if _host_matches(r["url"], include) else 1)
+            rows = sorted(rows, key=lambda r: 0 if host_matches(r["url"], include) else 1)
         rows = rows[:max_results]
 
         n = max(1, len(rows))
@@ -318,9 +308,9 @@ class Tavily:
         def keep(url: str) -> bool:
             if not paths.keep(urlsplit(url).path or "/"):
                 return False
-            if domains and not _host_matches(url, domains):
+            if domains and not host_matches(url, domains):
                 return False
-            if no_domains and _host_matches(url, no_domains):
+            if no_domains and host_matches(url, no_domains):
                 return False
             return external or site_of(url) == base_site
         return keep

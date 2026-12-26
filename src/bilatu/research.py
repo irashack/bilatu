@@ -7,7 +7,7 @@ import httpx
 from .convert import off_loop
 from .excerpt import _tokens, excerpt
 from .guard import TargetRefused, site_of
-from .search import url_key
+from .search import host_matches, url_key
 from .views import sections
 
 
@@ -37,13 +37,15 @@ def _passage(page, query, room):
     return {}
 
 
-async def _read(state, row, terms, fresh, deadline):
+async def _read(state, row, terms, fresh, deadline, on_site=lambda url: True):
     try:
         async with asyncio.timeout_at(deadline):
             page = await state.fetcher.fetch(row["url"], fresh=fresh,
                                             deadline=max(0, deadline - asyncio.get_running_loop().time()))
             if not page.ok:
                 return None, page.reason or "failed"
+            if page.landed and not on_site(page.landed):
+                return None, "other_site"          # a redirect left the sites asked for
             text = page.markdown or page.raw
             if terms and not await off_loop(len(text), lambda: any(t in terms for t in _tokens(text))):
                 return None, "no_match"
@@ -78,7 +80,7 @@ def cancel_pending(tasks):
             task.cancel()
 
 
-async def _read_ranked(state, rows, terms, sources, fresh, deadline):
+async def _read_ranked(state, rows, terms, sources, fresh, deadline, on_site=lambda url: True):
     """Start in rank order. Use at most one spare read and three slots in total."""
     loop = asyncio.get_running_loop()
     delay = state.cfg.research_hedge_delay
@@ -117,7 +119,7 @@ async def _read_ranked(state, rows, terms, sources, fresh, deadline):
                     kind = "hedge"
                 waiting.remove(index)
                 state.metrics.inc("bilatu_research_reads_total", kind=kind)
-                task = asyncio.create_task(_read(state, rows[index], terms, fresh, deadline))
+                task = asyncio.create_task(_read(state, rows[index], terms, fresh, deadline, on_site))
                 active[index] = task, now
             if not active:
                 break
@@ -172,7 +174,11 @@ async def collect(state, query, sources, max_chars, *, fresh=False, **options):
                 seen.add(key)
             if len(rows) == 2 * sources:
                 break
-        pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline)
+        wanted, unwanted = options.get("include_domains"), options.get("exclude_domains")
+
+        def on_site(url):
+            return (not wanted or host_matches(url, wanted)) and not (unwanted and host_matches(url, unwanted))
+        pages, failures = await _read_ranked(state, rows, set(_tokens(query)), sources, fresh, deadline, on_site)
         size = sum(len(page.markdown or page.raw) for _, page in pages)
         out = await off_loop(size, _bundle, pages, failures, sources, query, budget)
         state.metrics.observe("bilatu_research_duration_seconds", loop.time() - searched, phase="read")
