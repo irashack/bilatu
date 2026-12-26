@@ -145,6 +145,9 @@ class TTLCache:
             _, (_, _, old) = self._data.popitem(last=False)
             self.bytes -= old
 
+    def pop(self, key: tuple) -> None:
+        self._drop(key)
+
     def _drop(self, key: tuple) -> None:
         item = self._data.pop(key, None)
         if item is not None:

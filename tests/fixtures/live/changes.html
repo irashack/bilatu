@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Changes</title></head>
+<body>
+<nav id="menu"></nav>
+<main><h1>Results</h1><ul id="list"><li><a href="#a">Alpha</a></li></ul>
+<button id="more">Load more</button><button id="last">Finish</button><p id="done"></p></main>
+<script>
+const menu = document.getElementById('menu');
+for (let i = 0; i < 30; i++) menu.insertAdjacentHTML('beforeend', `<a href="#s${i}">Section ${i}</a> `);
+document.getElementById('more').onclick = () => setTimeout(() => {
+  // A control above everything else: every element after it gets another number.
+  document.body.insertAdjacentHTML('afterbegin', '<button>Close notice</button>');
+  document.getElementById('list').insertAdjacentHTML('beforeend', '<li><a href="#b">Beta arrived</a></li>');
+}, 1500);
+document.getElementById('last').onclick = () => { document.getElementById('done').textContent = 'All finished'; };
+</script>
+</body></html>
