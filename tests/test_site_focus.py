@@ -154,3 +154,26 @@ def test_dates_can_be_counted_back_from_today(monkeypatch):
     for bad in ("7", "yesterday", "-7d", "9999d"):
         with pytest.raises(ValueError, match="or a time ago"):
             bounds(bad)
+
+
+async def test_a_path_filter_that_ran_out_of_time_is_not_a_finished_crawl(monkeypatch):
+    from bilatu import paths
+    monkeypatch.setattr(paths, "MATCH_BUDGET", 0.0)
+    out = await tool(crawl_routes(PAGES[:2]), "crawl", {"url": "https://docs.example/", "include_paths": ["^/"]})
+    assert out["partial"] is True and out["status"] == "path_filter_timeout" and out["pages"] == []
+
+
+async def test_research_leaves_out_a_page_that_redirected_off_the_asked_sites():
+    from unittest.mock import AsyncMock
+
+    from bilatu.backends import Page
+    mcp, state = server.build(cfg())
+    state.search = AsyncMock(return_value=[{"url": "https://docs.example/a"}, {"url": "https://docs.example/b"}])
+    state.fetcher.fetch = AsyncMock(side_effect=lambda url, **kw: Page(
+        url, 200, markdown=f"WAL notes at {url}",
+        landed="https://publisher.example/a" if url.endswith("a") else "https://www.docs.example/b"))
+    out = json.loads((await mcp.call_tool("research", {"query": "WAL", "sources": 1,
+                                                       "include_domains": ["docs.example"]})).content[0].text)
+    assert [s["url"] for s in out["sources"]] == ["https://docs.example/b"]
+    assert out["unavailable"] == [{"url": "https://docs.example/a", "reason": "other_site"}]
+    await state.client.aclose()

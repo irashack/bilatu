@@ -515,8 +515,9 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         return out
 
     @mcp.tool(description="Crawl a site from `url`: up to `limit` pages, `depth` links deep, as markdown. Obeys robots.txt. "
-                          "Pass `query` to get only the sections of each page that answer it; a page with none comes "
-                          "back as `no_match` without text. `max_chars` is the budget for all pages together. "
+                          "Pass `query` to leave out pages that say nothing about it (they come back as `no_match` without text) "
+                          "and, of a page longer than its share of `max_chars`, all but the sections that answer it. "
+                          "`max_chars` is the budget for all pages together. "
                           "`include_paths` and `exclude_paths` are regular expressions matched against each URL's path "
                           "(e.g. ^/docs/). `partial: true` means the crawl did not finish (`status`), so a page missing "
                           "from it may still exist. `skipped` counts pages left out: blocked, empty or filtered.")
@@ -549,6 +550,9 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         size = sum(len(p["markdown"]) for p in pages)
         out = {"status": status, "partial": status != "completed",
                "pages": await off_loop(size, crawl_pages, pages, query, budget)}
+        if paths.exhausted:
+            # The filter fails closed, so pages that match may be among those left out.
+            out.update(partial=True, status="path_filter_timeout")
         if skipped:
             out["skipped"] = skipped
         return out
