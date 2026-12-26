@@ -331,8 +331,8 @@ client's base URL to Bilatu (`http://bilatu:8080`, no path) and its API key to a
 |---|---|
 | `POST /search` | Tavily's search: `query`, `max_results` (0-20), `topic` (`news` searches news), `include_domains` / `exclude_domains` (and `include_domains_mode`), `search_depth` (`advanced` reads each result and returns its most relevant passages as `content`; `chunks_per_source`; each result's `content_source` says `page` or `snippet`), `include_raw_content` (`markdown` or `text`), `include_favicon` |
 | `POST /extract` | Up to 20 `urls` read through the lanes, as `markdown` or `text` (`format`); `include_images`; `query` keeps the most relevant passages. Pages no lane returned are in `failed_results` |
-| `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format` |
-| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; a large site can take minutes, so crw stops after about two thirds of `timeout` (30 s) and the answer is the links found by then. When there are none, it is the links on the page itself, read in the time left |
+| `POST /crawl` | A site from `url`: `max_depth` (up to 3), `limit` (up to 50), `select_paths` / `exclude_paths` (regular expressions, up to 20 of 200 characters each), `select_domains` / `exclude_domains`, `allow_external`, `format`. A crawl that failed answers 502, one that ran out of time 504 |
+| `POST /map` | Up to `limit` of the site's links, with the same filters. Bilatu asks crw's map for no more than it needs; a large site can take minutes, so crw stops after about two thirds of `timeout` (30 s) and the answer is the links found by then. When there are none, it is the links on the page itself, read in the time left. `partial` and `warning` say when not every link was seen |
 
 ```python
 from tavily import TavilyClient
@@ -356,7 +356,7 @@ and for tools that take a self-hosted Firecrawl URL). Set the client's API URL t
 | `POST /v1/scrape`, `/v2/scrape` | One page read through the lanes: `formats` `markdown`, `html`, `rawHtml`, `links` (names or v2's `{"type": ...}` objects), `timeout` in milliseconds (up to 110 s), v2's `maxAge: 0` reads it fresh. `metadata` carries `title`, `description`, `language`, `sourceURL`, `url` and `statusCode` |
 | `POST /v1/search`, `/v2/search` | Search: `query`, `limit` (up to 20), `sources` `web` and `news`, `includeDomains` / `excludeDomains`, `timeout` in milliseconds for the whole search; `scrapeOptions.formats` also reads each result. v1 answers with one list (web, then news), v2 with `data.web` and `data.news` |
 | `POST /v1/map`, `/v2/map` | Up to `limit` (1000) of the site's links; `search` keeps the links that match it, best first; `includeSubdomains`. `warning` says when not every link was seen |
-| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once and at most two per token |
+| `POST /v1/crawl`, `/v2/crawl` | Starts a crawl (`limit` up to 50 pages, `maxDepth` or v2's `maxDiscoveryDepth` up to 3, `includePaths` / `excludePaths` as regular expressions (up to 20 of 200 characters each), `allowExternalLinks`, `allowSubdomains`, `scrapeOptions.formats` `markdown` and `links`) and answers with its `id`; `GET /v1/crawl/<id>` (or v2) gives its status and pages, `DELETE` cancels it. `partial` and `warning` say when the path filter ran out of time. The path and host options filter the pages crw finds rather than steering its crawl. Only the token that started a crawl can read or cancel it; finished crawls are kept for an hour, at most four run at once and at most two per token |
 
 ```python
 from firecrawl import Firecrawl
@@ -372,7 +372,8 @@ lane returned the page, 503 (with `Retry-After`) when Bilatu's fetch backends ar
 counterpart for (`screenshot`, `json`, `summary` and the like) and page
 `actions` are accepted and left out, with a `warning`; usage is reported as zero credits.
 
-**Change tracking** (Firecrawl's `changeTracking` format): a scrape with `{"type":
+**Change tracking** (Firecrawl's `changeTracking` format; a read that was cut short answers 503 and leaves the last
+snapshot as it was): a scrape with `{"type":
 "changeTracking", "modes": ["git-diff"], "tag": "..."}` in v2's `formats` (v1: the name
 `changeTracking` and `changeTrackingOptions`) reads the page fresh, compares its markdown with
 the last tracked scrape of that URL and answers `changeTracking` with `previousScrapeAt`,
