@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 
 from bilatu import boilerplate, reddit, stackexchange, views, youtube
 from bilatu.fetcher import Fetcher
@@ -123,10 +124,33 @@ async def test_youtube_route_through_the_lanes():
     assert all(host == "pia-crw" for host, _ in calls)
 
 
-async def test_youtube_route_asks_the_browser_when_the_track_is_empty():
+@pytest.mark.parametrize("empty", [False, True])
+async def test_youtube_retries_failed_captions_but_caches_empty_tracks(empty):
+    url = "https://youtu.be/dQw4w9WgXcQ"
+    track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
+    pages = {youtube.watch_url("dQw4w9WgXcQ"): WATCH, track: ""}
+    calls = []
+
+    def serve(req):
+        if not empty and len(calls) == 2:
+            raise httpx.ReadTimeout("caption timeout")
+        return crw_by_url(pages)(req)
+
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): serve}, calls)) as c:
+        fetcher = Fetcher(cfg(camofox=None), c)
+        first = await fetcher.fetch(url)
+        pages[track] = JSON3
+        second = await fetcher.fetch(url)
+    assert first.partial and first.interrupted == (not empty)
+    assert second.partial == empty and not second.interrupted
+    assert len(calls) == (2 if empty else 4)
+
+
+@pytest.mark.parametrize("reply", ["", None])
+async def test_youtube_route_asks_the_browser_when_the_track_is_empty_or_failed(reply):
     calls, scripts = [], []
     track = "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=json3"
-    pages = {youtube.watch_url("dQw4w9WgXcQ"): WATCH, track: ""}
+    pages = {youtube.watch_url("dQw4w9WgXcQ"): WATCH, track: reply}
 
     def evaluate(req):
         expr = json.loads(req.content)["expression"]
@@ -147,7 +171,9 @@ async def test_youtube_route_asks_the_browser_when_the_track_is_empty():
     assert page.ok and "and so do I" in page.markdown
     assert page.note == "description and transcript (captions read in the browser)"
     assert "c=ANDROID" in scripts[1] and ("camofox", "/tabs/t1") in calls
-    assert any(t.startswith("pia/crw (YouTube captions): empty page") for t in page.tried)
+    assert not page.interrupted
+    if reply == "":
+        assert any(t.startswith("pia/crw (YouTube captions): empty page") for t in page.tried)
 
 
 async def test_youtube_route_without_captions_says_so():
@@ -280,6 +306,21 @@ async def test_stackexchange_route():
     assert page.ok and page.title == 'What does the "yield" keyword do?' and page.partial
     assert page.note == "the question and its answers by votes, from the Stack Exchange API"
     assert "Collectives" not in page.markdown and len(calls) == 2
+
+
+async def test_stackexchange_retries_failed_answers_but_caches_a_capped_page():
+    url = "https://stackoverflow.com/questions/231767/x"
+    pages = {stackexchange.question_api("stackoverflow", "231767"): json.dumps(QUESTION)}
+    calls = []
+    async with httpx.AsyncClient(transport=transport({("pia-crw", "/v1/scrape"): crw_by_url(pages)}, calls)) as c:
+        fetcher = Fetcher(cfg(), c)
+        first = await fetcher.fetch(url)
+        pages[stackexchange.answers_api("stackoverflow", "231767")] = json.dumps(ANSWERS)
+        second = await fetcher.fetch(url)
+        cached = await fetcher.fetch(url)
+    assert first.partial and first.interrupted
+    assert second.partial and not second.interrupted and "Bite code" in second.markdown
+    assert cached.markdown == second.markdown and len(calls) == 4
 
 
 # --- views ------------------------------------------------------------------------------------
