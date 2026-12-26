@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import httpx
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
+from .markup import TAG, elements
 from .search import FROM_RANGE, combine_results
 
 if TYPE_CHECKING:
@@ -19,12 +20,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("bilatu")
 
-_ELEMENT = re.compile(r"<(a|p)\b([^>]*)>(.*?)</\1\s*>", re.I | re.S)
-_TAG = re.compile(r"<[^>]+>")
-
 
 def _attr(attrs: str, name: str) -> str:
-    m = re.search(rf"""\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", attrs, re.I)
+    m = re.search(rf"""(?<![\w-]){name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", attrs, re.I)
     return htmllib.unescape(next((g for g in m.groups() if g is not None), "")) if m else ""
 
 
@@ -33,7 +31,7 @@ def _classes(attrs: str) -> set[str]:
 
 
 def _text(fragment: str) -> str:
-    return re.sub(r"\s+", " ", htmllib.unescape(_TAG.sub(" ", fragment))).strip()
+    return re.sub(r"\s+", " ", htmllib.unescape(TAG.sub(" ", fragment))).strip()
 
 
 def _public(url: str, own: tuple[str, ...]) -> bool:
@@ -63,13 +61,13 @@ def parse_duckduckgo(page: str) -> list[dict]:
     """html.duckduckgo.com/html/: each result's title link has class result__a and its snippet
     class result__snippet; ads point at duckduckgo.com/y.js and are dropped."""
     rows: list[dict] = []
-    for m in _ELEMENT.finditer(page):
-        classes = _classes(m.group(2))
+    for _, attrs, inner in elements(page, "a", "p"):
+        classes = _classes(attrs)
         if "result__a" in classes:
-            url = _ddg_target(_attr(m.group(2), "href"))
-            rows.append({"title": _text(m.group(3)), "url": url, "snippet": "", "engines": ["duckduckgo"]})
+            url = _ddg_target(_attr(attrs, "href"))
+            rows.append({"title": _text(inner), "url": url, "snippet": "", "engines": ["duckduckgo"]})
         elif "result__snippet" in classes and rows and not rows[-1]["snippet"]:
-            rows[-1]["snippet"] = _text(m.group(3))
+            rows[-1]["snippet"] = _text(inner)
     return [r for r in rows if r["title"] and _public(r["url"], ("duckduckgo.com",))]
 
 
@@ -86,10 +84,7 @@ def _yahoo_target(href: str) -> str:
     return href
 
 
-# "algo" as a whole class name: inside a result, newer markup has a favicon div with class
-# algo-favicon, and \b matches at the hyphen, which would split every result in two.
-_YAHOO_RESULT = re.compile(
-    r"""<div\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?algo(?=["'\s])[^"']*["'][^>]*>""", re.I)
+_DIV = re.compile(r"<div\b([^<>]*)>", re.I)
 
 
 def parse_yahoo(page: str) -> list[dict]:
@@ -98,17 +93,19 @@ def parse_yahoo(page: str) -> list[dict]:
     h3), and the snippet in a div with class compText. Sitelinks under a result are not rows.
     Ads live in other blocks and point at Yahoo or Bing click URLs."""
     rows: list[dict] = []
-    starts = [m.start() for m in _YAHOO_RESULT.finditer(page)] + [len(page)]
+    # "algo" as a whole class name: inside a result, newer markup has a favicon div with class
+    # algo-favicon, which must not split the result in two.
+    starts = [m.start() for m in _DIV.finditer(page) if "algo" in _classes(m[1])] + [len(page)]
     for a, b in zip(starts, starts[1:]):
         block = page[a:b]
-        link = re.search(r"<a\b([^>]*\bhref\s*=[^>]*)>(.*?)</a\s*>", block, re.I | re.S)
+        link = next(elements(block, "a", wanted=lambda attrs: _attr(attrs, "href")), None)
         if not link:
             continue
-        url = _yahoo_target(_attr(link.group(1), "href"))
-        h3 = re.search(r"<h3\b[^>]*>(.*?)</h3\s*>", block, re.I | re.S)
-        title = _attr(link.group(1), "aria-label") or (_text(h3.group(1)) if h3 else _text(link.group(2)))
-        snip = re.search(r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\bcompText\b[^>]*>(.*?)</div\s*>""", block, re.I | re.S)
-        rows.append({"title": title, "url": url, "snippet": _text(snip.group(1)) if snip else "",
+        url = _yahoo_target(_attr(link[1], "href"))
+        h3 = next(elements(block, "h3"), None)
+        title = _attr(link[1], "aria-label") or _text((h3 or link)[2])
+        snip = next(elements(block, "div", wanted=lambda attrs: re.search(r"\bcompText\b", _attr(attrs, "class"))), None)
+        rows.append({"title": title, "url": url, "snippet": _text(snip[2]) if snip else "",
                      "engines": ["yahoo"]})
     return [r for r in rows if r["title"] and _public(r["url"], ("yahoo.com", "bing.com", "yahoo.net"))]
 

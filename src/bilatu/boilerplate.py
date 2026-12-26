@@ -7,10 +7,15 @@ when nothing but them was there, so the fetch counts as failed and a rendering t
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from itertools import accumulate
 
-# A selector list and one brace block (possessive: no backtracking, linear in the text); a block
-# counts as a CSS rule when it holds a `property: value` declaration (_is_rule).
-CSS_BLOCK = re.compile(r"[^{}\n;]{1,300}+\{[^{}]*+\}")
+from .markup import words_only
+
+# A selector list of at most SELECTOR_CHARS and one brace block; a block counts as a CSS rule when it
+# holds a `property: value` declaration.
+CSS_BRACES = re.compile(r"\{[^{}]*+\}")
+SELECTOR_CHARS = 300
 CSS_DECL = re.compile(r"[\w-]\s*:")
 FENCE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})", re.M)
 # Consent managers' own markup and selectors.
@@ -35,32 +40,50 @@ COOKIE_LINE = re.compile(r"we use cookies|this (?:web ?)?site uses cookies", re.
 CONSENT_WORD = re.compile(r"cookie|consent|privacy|vendor|partner|preference|tracking|advertis|"
                           r"personal data|opt[- ]out|legitimate interest|leg\.interest|always active", re.I)
 # A Salesforce Experience Cloud (Lightning/Aura) page whose components never rendered.
-APP_SHELL = re.compile(r"sorry to interrupt\s+css error|^\s*loading\s*$(?:.|\n){0,400}^\s*article detail\s*$",
-                       re.I | re.M)
+SHELL_ERROR = re.compile(r"sorry to interrupt\s+css error", re.I)
+SHELL_LOADING = re.compile(r"^[^\S\n]*loading[^\S\n]*$", re.I | re.M)
+SHELL_DETAIL = re.compile(r"^[^\S\n]*article detail[^\S\n]*$", re.I | re.M)
+SHELL_GAP = 400
 
 
 def _words(text: str) -> int:
     """Readable characters: letters and digits, link targets and image URLs left out."""
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
-    text = re.sub(r"\]\([^)]*\)", "]", text)
-    text = re.sub(r"https?://\S+", " ", text)
-    return len(re.findall(r"\w", text))
+    return len(re.findall(r"\w", words_only(text)))
 
 
-def _rules(text: str) -> list[re.Match]:
-    return [m for m in CSS_BLOCK.finditer(text) if CSS_DECL.search(m.group(0))]
+def _app_shell(text: str) -> bool:
+    if SHELL_ERROR.search(text):
+        return True
+    details = [m.start() for m in SHELL_DETAIL.finditer(text)]
+    loading = [m.end() for m in SHELL_LOADING.finditer(text)] if details else []
+    return any((n := bisect_right(loading, at)) and at - loading[n - 1] <= SHELL_GAP for at in details)
+
+
+def _rules(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each CSS rule, its selectors included."""
+    rules, at = [], 0
+    for m in CSS_BRACES.finditer(text):
+        window = max(at, m.start() - SELECTOR_CHARS)
+        head = text[window:m.start()]
+        start = window + max(head.rfind(mark) for mark in "{}\n;") + 1
+        if start == m.start():
+            continue
+        at = m.end()
+        if CSS_DECL.search(text, start, at):
+            rules.append((start, at))
+    return rules
 
 
 def _runs(text: str) -> list[tuple[int, int]]:
     """(start, end) of each run of three or more CSS rules separated only by whitespace."""
     runs, start, end, count = [], -1, -1, 0
-    for m in _rules(text):
-        if count and text[end:m.start()].strip() == "":
-            end, count = m.end(), count + 1
+    for first, last in _rules(text):
+        if count and not text[end:first].strip():
+            end, count = last, count + 1
             continue
         if count >= 3:
             runs.append((start, end))
-        start, end, count = m.start(), m.end(), 1
+        start, end, count = first, last, 1
     if count >= 3:
         runs.append((start, end))
     return runs
@@ -99,7 +122,7 @@ def css_share(text: str) -> float:
         return 0.0
     css = 0
     for piece, fenced in _outside_fences(text):
-        css += sum(len(m.group(0)) for m in _rules(piece) if not fenced or CMP_NAME.search(m.group(0)))
+        css += sum(end - start for start, end in _rules(piece) if not fenced or CMP_NAME.search(piece, start, end))
     return css / len(text)
 
 
@@ -116,18 +139,17 @@ def _consent_span(lines: list[str]) -> tuple[int, int] | None:
     text = [bool(re.search(r"\w", line)) for line in lines]
     marker = [bool(CONSENT_START.search(line) or CONSENT_END.search(line)) for line in lines]
     button = [(m.group(0).lower() if (m := CONSENT_BUTTON.search(line)) else "") for line in lines]
+    # Totals up to each line, so that a span's own count is one subtraction.
+    texts, words, markers = ([0, *accumulate(a and b for a, b in zip(text, marks))] for marks in (text, word, marker))
     starts = [i for i, line in enumerate(lines) if CONSENT_START.search(line)][:SPAN_TRIES]
     ends = [i for i, line in enumerate(lines) if CONSENT_END.search(line)]
     for start in starts:
         after = [e for e in ends if start <= e < start + SPAN_LINES][-SPAN_TRIES:]
+        pressed = [i for i in range(start, min(len(lines), start + SPAN_LINES)) if button[i]]
+        second = next((i for i in pressed if button[i] != button[pressed[0]]), len(lines))
         for end in reversed(after):
-            rows = [i for i in range(start, end + 1) if text[i]]
-            if not rows:
-                continue
-            dense = sum(word[i] for i in rows) / len(rows)
-            markers = sum(marker[i] for i in rows)
-            buttons = {button[i] for i in rows if button[i]}
-            if dense >= 0.3 and markers >= 3 and len(buttons) >= 2:
+            rows, dense, marked = (total[end + 1] - total[start] for total in (texts, words, markers))
+            if rows and dense / rows >= 0.3 and marked >= 3 and second <= end:
                 return start, end
     return None
 
@@ -161,10 +183,11 @@ def strip_consent(markdown: str) -> str:
 # signed-out reader sees (a discussion's markdown opens with three banners).
 GITHUB_SESSION = re.compile(
     r"(?:You (?:signed in with|signed out in|switched accounts on) another tab or window\. "
-    r"\[?Reload\]?(?:\([^)]*\))? to refresh your session\.\s*)+(?:Dismiss alert)?[ \t]*")
+    r"\[?Reload\]?(?:\([^()\n]*\))? to refresh your session\.\s*)+(?:Dismiss alert)?[ \t]*")
 GITHUB_CHROME = re.compile(r"(?m)^[ \t]*(?:You can\u2019t perform that action at this time\.|"
                            r"You can't perform that action at this time\.|Comment options|All reactions)[ \t]*$\n?")
-GITHUB_VOTE = re.compile(r"(\d[\d,.]*[kK]?)?[ \t]*You must be logged in to vote[ \t]*")
+GITHUB_VOTE = re.compile(r"You must be logged in to vote[ \t]*")
+VOTES = re.compile(r"\d[\d,.]*[kK]?\Z")
 
 
 def strip_github(markdown: str) -> str:
@@ -172,7 +195,13 @@ def strip_github(markdown: str) -> str:
         return markdown
     out = GITHUB_SESSION.sub("", markdown)
     out = GITHUB_CHROME.sub("", out)
-    return GITHUB_VOTE.sub(lambda m: f"{m.group(1)} votes" if m.group(1) else "", out)
+    parts, at = [], 0
+    for m in GITHUB_VOTE.finditer(out):
+        before = out[at:m.start()].rstrip(" \t")
+        votes = VOTES.search(before, max(0, len(before) - 20))      # the count stands right before it
+        parts += [before, " votes" if votes else ""]
+        at = m.end()
+    return "".join([*parts, out[at:]])
 
 
 def strip(markdown: str) -> str:
@@ -191,7 +220,7 @@ def verdict(text: str, status: int | str = "no status") -> str:
         return ""
     cleaned = strip(text)
     left = _words(cleaned)
-    if APP_SHELL.search(text) and left < 3000:
+    if left < 3000 and _app_shell(text):
         return f"empty page ({status}: the app shell never rendered)"
     if left < 400 and left < total * 0.5:
         what = "CSS" if css_share(text) > 0.3 else "a cookie banner"
