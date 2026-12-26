@@ -336,12 +336,12 @@ class State:
         page = await self.fetcher.fetch(url, deadline=max(0.0, deadline - time.monotonic()))
         if not page.ok:
             raise RuntimeError(f"map failed: {page.error or 'no lane returned the page'}")
-        seen: list[str] = list(found)
+        seen = dict.fromkeys(found)
         for target in re.findall(r"\]\(\s*<?([^)\s>]+)", page.markdown or page.raw):
             link = urldefrag(urljoin(page.landed or url, target))[0]
-            if link.startswith(("http://", "https://")) and link not in seen:
-                seen.append(link)
-        return seen[:want], "the site could not be mapped: these are only the links on the page itself"
+            if link.startswith(("http://", "https://")):
+                seen.setdefault(link, None)
+        return list(seen)[:want], "the site could not be mapped: these are only the links on the page itself"
 
     def degoog(self) -> Degoog:
         if not self.cfg.degoog:

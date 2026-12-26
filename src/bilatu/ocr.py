@@ -102,7 +102,7 @@ async def ocr_pdf(data: bytes, max_pages: int = 15, timeout: float = 60, max_pix
                 except OSError:
                     pass
             done = n
-            text = re.sub(r"[ \t]+\n", "\n", text)
+            text = re.sub(r"(?<![ \t])[ \t]++\n", "\n", text)
             text = re.sub(r"\n{3,}", "\n\n", text).strip()
             if text:
                 parts.append(f"## Page {n}\n\n{text}")

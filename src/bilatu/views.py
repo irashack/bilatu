@@ -21,6 +21,7 @@ this is our own code, no donsetch code is used.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 
 from .excerpt import STOPWORDS, _lines, _tokens
@@ -56,10 +57,14 @@ def sections(markdown: str) -> list[Section]:
     first = heads[0][0] if heads else len(markdown)
     if markdown[:first].strip():
         out.append(Section("s0", 0, "", 0, first, first))
+    ends, open_heads = [len(markdown)] * len(heads), []     # a section ends at the next heading of its level or above
+    for n, (pos, level, _) in enumerate(heads):
+        while open_heads and heads[open_heads[-1]][1] >= level:
+            ends[open_heads.pop()] = pos
+        open_heads.append(n)
     for n, (pos, level, text) in enumerate(heads):
         nxt = heads[n + 1][0] if n + 1 < len(heads) else len(markdown)
-        end = next((p for p, lv, _ in heads[n + 1:] if lv <= level), len(markdown))
-        out.append(Section(f"s{n + 1}", level, text, pos, end, nxt))
+        out.append(Section(f"s{n + 1}", level, text, pos, ends[n], nxt))
     return out
 
 
@@ -110,12 +115,13 @@ def _closest(pieces: list[tuple[int, str, set[str]]], phrase: str) -> tuple[int,
 
 def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]:
     found = sections(markdown)
+    starts = [s.start for s in found]
     plain = markdown.translate(_PLAIN)
     pieces = None      # the page in passages, with their words: made when a phrase is missing
 
     def where(pos: int) -> str:
-        own = [s for s in found if s.start <= pos < s.own_end]
-        return own[-1].id if own else ""
+        at = bisect_right(starts, pos) - 1         # their own texts follow one another
+        return found[at].id if at >= 0 and pos < found[at].own_end else ""
 
     out = []
     for phrase in phrases[:MAX_PHRASES]:
@@ -129,11 +135,7 @@ def must_contain(markdown: str, phrases: list[str], partial: bool) -> list[dict]
                                "ask for a shorter one"})
             continue
         hits = list(_pattern(phrase.translate(_PLAIN)).finditer(plain))
-        ids: list[str] = []
-        for m in hits:
-            sid = where(m.start())
-            if sid and sid not in ids:
-                ids.append(sid)
+        ids = [sid for sid in dict.fromkeys(where(m.start()) for m in hits) if sid]
         excerpts = []
         for m in hits[:EXCERPTS_PER_PHRASE]:
             a, b = max(0, m.start() - EXCERPT_RADIUS), min(len(markdown), m.end() + EXCERPT_RADIUS)

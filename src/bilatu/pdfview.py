@@ -8,12 +8,17 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-VIEWER = re.compile(r"<div\b[^<>]*\bid=\"viewer\"[^<>]*\bclass=\"[^\"<>]*\bpdfViewer\b[^<>]*>")
-PAGE = re.compile(r"<div\b[^<>]*\bclass=\"page\"[^<>]*\bdata-page-number=\"(\d+)\"")
+DIV = re.compile(r"<div\b([^<>]*)>")
+VIEWER_ID = re.compile(r"\bid=\"viewer\"")
+CLASS = re.compile(r"\bclass=\"([^\"]*)")
+VIEWER_CLASS = re.compile(r"\bpdfViewer\b")
+PAGE_CLASS = re.compile(r"\bclass=\"page\"")
+PAGE_NUMBER = re.compile(r"\bdata-page-number=\"(\d+)\"")
 # pdf.js adds this mark to a page's text layer once all of its text is there.
 DRAWN = re.compile(r"<div\b[^<>]*\bclass=\"endOfContent\b")
 # The count the toolbar shows: a very long PDF has fewer page boxes than pages.
-COUNT = re.compile(r"\bid=\"numPages\"[^<>]*\bpagesCount(?:&quot;|\")\s*:\s*(\d+)")
+COUNT_TAG = re.compile(r"\bid=\"numPages\"[^<>]*")
+COUNT = re.compile(r"\bpagesCount(?:&quot;|\")\s*:\s*(\d+)")
 # The same viewer once it is text: a markdown answer, or an accessibility snapshot.
 TOOLBAR = ("Highlight All", "Match Case", "Automatic Zoom")
 CONTROLS = ('spinbutton "Page"', 'button "Zoom Out"', 'button "Zoom In"')
@@ -39,13 +44,27 @@ class View:
         return f"{what}, of which the browser showed only {part}"
 
 
+def _is_viewer(attrs: str) -> bool:
+    m = VIEWER_ID.search(attrs)
+    return m is not None and any(VIEWER_CLASS.search(c) for c in CLASS.findall(attrs, m.end()))
+
+
+def _page_number(attrs: str) -> int:
+    page = PAGE_CLASS.search(attrs)
+    m = PAGE_NUMBER.search(attrs, page.end()) if page else None
+    return int(m.group(1)) if m else 0
+
+
 def from_html(html: str) -> View | None:
     """The viewer in a page's HTML, or None when the page is not one."""
-    m = VIEWER.search(html)
-    if m is None or 'id="numPages"' not in html[:m.start()]:
+    if 'id="viewer"' not in html or "pdfViewer" not in html:
+        return None
+    m = next((m for m in DIV.finditer(html) if _is_viewer(m.group(1))), None)
+    tag = COUNT_TAG.search(html, 0, m.start()) if m else None
+    if tag is None:
         return None         # a page that embeds pdf.js without its toolbar is a page of its own
-    count = COUNT.search(html, 0, m.start())
-    numbers = {int(n) for n in PAGE.findall(html, m.end())}
+    count = COUNT.search(tag.group())
+    numbers = {n for d in DIV.finditer(html, m.end()) if (n := _page_number(d.group(1)))}
     return View(max(len(numbers), int(count.group(1)) if count else 0),
                 len(DRAWN.findall(html, m.end())), html[m.start():])
 

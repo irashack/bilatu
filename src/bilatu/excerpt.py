@@ -1,6 +1,7 @@
 """Page-local BM25 excerpts with deterministic, character-budgeted output."""
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 
@@ -10,7 +11,7 @@ K1, B = 1.2, 0.75
 STOPWORDS = frozenset("a an and are as at be by for from how in is it of on or that the this to was what when where which with".split())
 HEADING = re.compile(r"^#{1,6}\s")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-TABLE_RULE = re.compile(r"\s*\|?[\s:|-]+\|?\s*")
+TABLE_RULE = re.compile(r"[\s:|-]+")
 
 
 def _lines(text):
@@ -98,7 +99,7 @@ def head_tail(markdown: str, max_chars: int) -> str:
 
 
 # Preserve offsets in the visible text so the same tokens can locate a passage.
-_HIDDEN = re.compile(r"\]\([^)]*\)|https?://\S+", re.I)
+_HIDDEN = re.compile(r"\]\([^)\]]*\)|https?://\S+", re.I)
 _WORD = re.compile(r"[^\W_]+")
 
 
@@ -201,9 +202,8 @@ def _clip_passage(text, size, query, inherited, lead):
             body_start += remainder.end()
     body_end = min(len(text), body_start + room)
     if body_end < len(text) and not text[body_end].isspace():
-        remainder = re.search(r"\S+$", text[end:body_end])
-        if remainder:
-            body_end = end + remainder.start()
+        while body_end > end and not text[body_end - 1].isspace():
+            body_end -= 1
     body = text[body_start:body_end].strip()
     return label + " ".join(filter(None, (
         marker if text[:heading_start].strip() or text[before:body_start].strip() else "", body,
@@ -302,26 +302,38 @@ def excerpt(markdown: str, query: str = "", max_chars: int | None = None, title:
         lead = prefix[:sentences[-1].end()] if sentences else _cut(lead, limit // 4)
     pieces = {0: lead}
 
-    def render():
-        out = [title_line] if title_line else []
-        previous = -1
-        for index in [*sorted(pieces), len(chunks)]:
-            gap = index - previous - 1
-            if gap:
-                out.append(f"[… {gap} section{'s' if gap != 1 else ''} omitted …]")
-            if index in pieces and pieces[index]:
-                out.append(pieces[index])
-            previous = index
-        return "\n\n".join(out)
+    def omitted(previous, index):
+        gap = index - previous - 1
+        return f"[… {gap} section{'s' if gap != 1 else ''} omitted …]" if gap else ""
 
+    def render():
+        out, previous = [title_line], -1
+        for index in [*sorted(pieces), len(chunks)]:
+            out += [omitted(previous, index), pieces.get(index, "")]
+            previous = index
+        return "\n\n".join(filter(None, out))
+
+    def cost(*parts):
+        return sum(len(part) + 2 for part in parts if part)
+
+    # What render() would give, followed as pieces come: `order` is the pieces' places, between the ends.
+    order = [-1, 0, len(chunks)]
+    size = cost(title_line, lead, omitted(0, len(chunks))) - 2
     kept = 0
     for i in ranked:
         part = chunks[i].text
         if i == 0 and part == lead:
             continue
         pieces[i] = part
-        excess = len(render()) - limit
+        at = bisect_left(order, i)
+        before, after = order[at - 1], order[at]
+        grown = size + (cost(part) - cost(lead) if i == 0 else
+                        cost(omitted(before, i), part, omitted(i, after)) - cost(omitted(before, after)))
+        excess = grown - limit
         if excess <= 0:
+            size = grown
+            if i:
+                order.insert(at, i)
             kept += 1
             continue
         if i == ranked[0]:

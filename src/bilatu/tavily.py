@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse, Response
 from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, judge
 from .convert import off_loop
 from .engines import SearchDegraded
+from .markup import IMAGE, LINK
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
 from .search import host_matches
@@ -79,8 +80,7 @@ def _favicon(url: str) -> str:
 
 def _as_text(markdown: str) -> str:
     """Tavily's format="text": markdown without its markup."""
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = LINK.sub(r"\1", IMAGE.sub("", markdown))
     text = re.sub(r"(?m)^\s{0,3}(#{1,6}|[-*+]|>|\d+\.)\s+", "", text)
     text = re.sub(r"[*_`~]{1,3}", "", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
@@ -88,12 +88,14 @@ def _as_text(markdown: str) -> str:
 
 def _images(markdown: str, base: str) -> list[str]:
     from urllib.parse import urljoin
-    seen: list[str] = []
-    for src in re.findall(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)", markdown):
-        full = urljoin(base, src)
-        if full.startswith(("http://", "https://")) and full not in seen:
-            seen.append(full)
-    return seen[:20]
+    seen: dict[str, None] = {}
+    for m in re.finditer(r"!\[[^\[\]]*\]\(\s*<?([^)\s>]+)", markdown):
+        full = urljoin(base, m[1])
+        if full.startswith(("http://", "https://")):
+            seen.setdefault(full, None)
+            if len(seen) == 20:
+                break
+    return list(seen)
 
 
 def pieces_of(text: str, size: int = 500) -> list[str]:

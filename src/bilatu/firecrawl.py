@@ -120,8 +120,9 @@ def _timeout_seconds(body: dict, default_ms: int) -> float:
 def title_of(markdown: str, raw: str) -> str:
     if title := html_title(raw):
         return title[:300]
-    m = re.search(r"(?m)^#{1,2}\s+(.+?)\s*#*\s*$", markdown or "")
-    return m.group(1).strip()[:300] if m else ""
+    m = re.search(r"(?m)^#{1,2}\s+(\S[^\n]*)", markdown or "")
+    text = m.group(1).rstrip() if m else ""
+    return (text.rstrip("#").rstrip() or text[:1])[:300]
 
 
 META = re.compile(r"<meta\b[^<>]*>", re.I)
@@ -143,7 +144,7 @@ def _meta(raw: str, *names: str) -> str:
 
 def links_of(markdown: str, raw: str, base: str) -> list[str]:
     targets = re.findall(r"""<a\s[^<>]*href=["']([^"'#][^"']*)["']""", raw or "", re.I)
-    targets += re.findall(r"(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]+)", markdown or "")
+    targets += re.findall(r"(?<!!)\[[^\[\]]*\]\(\s*<?([^)\s>]+)", markdown or "")
     seen: dict[str, None] = {}
     for t in targets:
         try:

@@ -61,8 +61,10 @@ def _lines(markdown):
         i = len(result) - 1
         while i >= 0 and not result[i].strip():
             i -= 1
-        if i >= 0 and (_COPY.fullmatch(result[i]) or _CODE_CAPTION.fullmatch(result[i])):
-            del result[i]
+        while i >= 0 and (not result[i].strip() or _COPY.fullmatch(result[i]) or _CODE_CAPTION.fullmatch(result[i])):
+            if result[i].strip():
+                del result[i]
+            i -= 1
         marker = opener[1][0]
         size = len(opener[1]) - len(opener[1].lstrip(marker))
         close = re.compile(rf" {{0,3}}{marker}{{{size},}}[ \t]*")
@@ -130,7 +132,7 @@ def _sections(lines):
         heading = _HEADING.fullmatch(line.rstrip("\r\n"))
         if heading:
             level = len(heading[1])
-            related = _RELATED.fullmatch(re.sub(r"\s+#+$", "", heading[2] or "").strip())
+            related = _RELATED.fullmatch(re.sub(r"(?<!\s)\s++#+$", "", heading[2] or "").strip())
             count = 0
             removable = True
             for body in reversed(result):
@@ -179,10 +181,14 @@ def _spacing(lines):
     return "".join(result).lstrip()
 
 
+# Each pass can uncover something for the next; ordinary pages settle in two or three.
+MAX_PASSES = 8
+
+
 def tidy(markdown: str) -> str:
     """Remove recognizable page chrome, including sections emptied by earlier rules."""
     markdown = _INVISIBLE.sub("", markdown)
-    while True:
+    for _ in range(MAX_PASSES):
         lines = []
         for line in _farms(_lines(markdown)):
             if not _FENCE.fullmatch(line.splitlines()[0]):
@@ -193,5 +199,6 @@ def tidy(markdown: str) -> str:
             lines.append(line)
         cleaned = _spacing(_sections(list(_duplicates(lines))))
         if cleaned == markdown:
-            return cleaned
+            break
         markdown = cleaned
+    return markdown
