@@ -634,3 +634,56 @@ async def test_a_row_across_two_windows_is_checked_whole():
     with pytest.raises(ToolError, match="no element"):
         await call("browse_act", tab_id="t1", action="click", ref=delete)
     assert b.acts == []
+
+
+async def test_automatic_snapshots_join_split_lines_and_count_reddit_comments_once():
+    from bilatu import reddit
+    from bilatu.backends import Camofox
+
+    text = ('- heading "Post Title: Example" [level=1]\n- button "4 Go to comments"\n'
+            + "".join(f'- article "Comment from {name} 1 year ago":\n  - paragraph: {name} says hello.\n'
+                      for name in ("Alice", "Bob", "Carol")))
+    browser = Browser(text, limit=170)
+    browser.TAIL = len(text) - text.index('- article "Comment from Carol')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(browser.handle)) as client:
+        cam = Camofox("http://camofox", client)
+        snap, url, complete = await cam.snapshot_all("t1")
+        prefix, _, short = await cam.snapshot_all("t1", pages=1)
+    thread = reddit.parse(snap)
+    assert thread.count() == 3 and thread.partial()
+    assert complete and url == browser.url and snap == text
+    assert not short and prefix == text[:browser.limit - browser.TAIL]
+
+
+@pytest.mark.parametrize("change, expected_offsets", [
+    ("refs", [0, 1000, 2000, 3000]),
+    ("size", [0, 1000, 0, 1000, 2000, 3000]),
+    ("tail", [0, 1000, 0, 1000, 2000, 3000]),
+    ("longer_first", [0, 1000, 2000, 0, 1000]),
+    ("longer_second", [0, 1000, 0, 1000, 2000]),
+])
+async def test_automatic_snapshot_changes(change, expected_offsets):
+    from bilatu.backends import Camofox
+
+    text = "".join(f"- paragraph: Line {i}\n" for i in range(190))
+    browser = Browser(text, limit=1500)
+    offsets = []
+
+    def handle(request):
+        offsets.append(int(request.url.params["offset"]))
+        data = browser.handle(request).json()
+        if change == "refs":
+            data["refsCount"] = len(offsets)
+        elif change == "tail" and len(offsets) == 2:
+            data["snapshot"] = data["snapshot"][:-1] + "!"
+        elif len(offsets) in {"size": (2,), "longer_first": (3, 5), "longer_second": (2, 5)}.get(change, ()):
+            data["totalChars"] += 1
+        return httpx.Response(200, json=data)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        snap, url, complete = await Camofox("http://camofox", client).snapshot_all("t1")
+    assert offsets == expected_offsets and url == browser.url
+    if change.startswith("longer"):
+        assert not complete and snap == text[:2000]
+    else:
+        assert complete and snap == text
