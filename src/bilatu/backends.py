@@ -729,9 +729,18 @@ class Camofox:
         camofox-browser takes a new snapshot for every window and forgets the last one's refs, so the
         windows of a page that changed in between do not fit together: read again, once. A change that
         leaves the length and the end alone goes unseen, so `windows` (offset, hash) lets window_is
-        check one before its refs are used."""
+        check one before its refs are used. Automatic reads need no refs and keep the
+        longest consistent prefix if neither attempt finishes."""
+        best = None
         for _ in range(2):
-            first = info = await self.snapshot_info(tab)
+            try:
+                first = info = await self.snapshot_info(tab)
+            except (httpx.HTTPError, ValueError):
+                if best is None:
+                    raise
+                return best
+            if best is not None and first["url"] != best["url"]:
+                return best
             parts, seen, at, tail = [], [(0, hash(info["snapshot"]))], 0, _window_tail(info, 0)
             # Also accept independent lines without a marker, repeated tail or total size.
             plain = automatic and first["has_more"] and not tail and not first["total"]
@@ -743,18 +752,22 @@ class Camofox:
                 except (httpx.HTTPError, ValueError):
                     if not automatic:
                         raise
-                    return {**first, "snapshot": ("\n" if plain else "").join(parts), "whole": False}
-                seen.append((at, hash(info["snapshot"])))
-                if (any(info[k] != first[k] for k in ("url", "total", "count"))
+                    info = None
+                if (info is None or info["url"] != first["url"] or info["total"] != first["total"]
+                        or (not automatic and info["count"] != first["count"])
                         or (not plain and not info["snapshot"].endswith("\n" + tail))):
                     if automatic:
-                        return {**first, "snapshot": ("\n" if plain else "").join(parts), "whole": False}
+                        prefix = ("\n" if plain else "").join(parts)
+                        if best is None or len(prefix) > len(best["snapshot"]):
+                            best = {**first, "snapshot": prefix, "whole": False}
+                        if info is None or info["url"] != first["url"]:
+                            return best
                     break
+                seen.append((at, hash(info["snapshot"])))
             else:
                 if plain:
                     parts.append(info["snapshot"])
-                    return {**first, "snapshot": "\n".join(parts), "whole": info["last"]}
-                if info["has_more"]:
+                elif info["has_more"]:
                     parts.append(info["snapshot"][:info["next_offset"] - at])
                 elif not parts:
                     parts.append(info["snapshot"])
@@ -762,7 +775,12 @@ class Camofox:
                     chunk = info["snapshot"][:-len(tail) - 1]
                     missing = first["total"] - at - len(chunk)
                     parts.append(chunk + (tail[-missing:] if missing > 0 else ""))
-                return {**info, "snapshot": "".join(parts), "whole": info["last"], "windows": seen}
+                text = ("\n" if plain else "").join(parts)
+                if not info["last"] and best is not None and len(best["snapshot"]) > len(text):
+                    return best
+                return {**info, "snapshot": text, "whole": info["last"], "windows": seen}
+        if best is not None:
+            return best
         info = await self.snapshot_info(tab)
         text = info["snapshot"][:info["next_offset"]] if info["has_more"] else info["snapshot"]
         return {**info, "snapshot": text, "whole": info["last"], "windows": []}
