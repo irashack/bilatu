@@ -447,6 +447,8 @@ class Firecrawl:
         links = [u for u in found if isinstance(u, str) and u and _host_ok(u, url, subdomains, external=False)]
         if search:
             links = matching_links(links, search)
+            if len(found) >= want:
+                missing = f"only the first {want} links of the site were searched"
         links = links[:limit]
         out = {"success": True, "links": links if version == 1 else [{"url": u} for u in links]}
         if missing:

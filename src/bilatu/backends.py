@@ -158,7 +158,7 @@ PAYWALL = re.compile(
     r"(?:for|to|reserved for|exclusive to) (?:paid |paying |registered )?(?:subscribers|members)|"
     r"you(?:'|’)?(?:ve| have) (?:(?:reached|hit|used(?: up)?) (?:all )?(?:of )?(?:your|the) (?:\w+ ){0,3}article limit|"
     r"(?:read|used(?: up)?) (?:all )?(?:of )?your (?:\w+ ){0,3}free (?:\w+ )?(?:articles?|stor(?:y|ies))\b)|"
-    r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:(?:just |only )?this|the full|the rest of this) (?:article|story|post)", re.I)
+    r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:(?:just |only )?this|the full|the rest of this) (?:article|story|post)\b(?!['’]s)", re.I)
 # Longer than this, the page is taken as the whole article with an offer under it.
 TEASER_CHARS = 4000
 

@@ -202,6 +202,7 @@ def test_hostile_text_is_read_in_time():
     ("Create a free account to unlock only this story.", True),
     ("[Create a free account](/join) to save this article.", False), ("Create a free account to comment on this story.", False),
     ("[Subscribe](/subscribe)\n\nOr create a free account to unlock badges and comments\n\n[Create account](/register)", False),
+    ("Create a free account to unlock just this article’s comments.", False), ("Sign up to unlock this storyline.", False),
     ("Create an account to follow just this author.", False), ("Sign up for free to get articles like this one by email.", False),
     ("If you have read the previous articles, skip this.", False), ("Subscribe to our newsletter.", False)])
 def test_paywall_notices_and_ordinary_prose(line, cut):

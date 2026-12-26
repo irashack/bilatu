@@ -324,7 +324,7 @@ class State:
             if len(links) >= want:
                 return links[:want], ""
             # crw does not say that it ran out of time, but it answers no sooner than this then.
-            if time.monotonic() - started < Crw.map_ends(timeout - reserve) - 0.5:
+            if time.monotonic() - started < Crw.map_ends(timeout - reserve) * 0.95:
                 if links:
                     return links, ""
             elif len(links) > 1:

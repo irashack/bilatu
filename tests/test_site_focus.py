@@ -102,7 +102,7 @@ async def test_map_search_finds_a_page_past_the_limit():
         await tool(routes, "map_site", {**args, "search": "pricing"})
 
 
-async def site_map(monkeypatch, took, links, page="[Guide](/guide) [Home](/)", want=1000):
+async def site_map(monkeypatch, took, links, page="[Guide](/guide) [Home](/)", want=1000, timeout=45):
     """State.site_map against a crw that answers with `links` after `took` seconds (None: never)."""
     clock = [100.0]
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
@@ -121,7 +121,7 @@ async def site_map(monkeypatch, took, links, page="[Guide](/guide) [Home](/)", w
     await state.client.aclose()
     async with httpx.AsyncClient(transport=transport(routes, [])) as client:
         state.client = state.fetcher.client = client
-        return *await state.site_map("https://docs.example/", want, timeout=45), asked
+        return *await state.site_map("https://docs.example/", want, timeout=timeout), asked
 
 
 async def test_a_large_site_is_mapped_as_far_as_the_time_goes(monkeypatch):
@@ -132,6 +132,9 @@ async def test_a_large_site_is_mapped_as_far_as_the_time_goes(monkeypatch):
     # Done in time, or as many as were asked for: nothing is known to be missing.
     assert (await site_map(monkeypatch, 9, many))[1] == ""
     assert (await site_map(monkeypatch, 33.1, many, want=300))[:2] == (many, "")
+    # A short limit: crw stops after 1 s, and an answer before that is a whole one.
+    assert (await site_map(monkeypatch, 0.6, many, timeout=4.5))[1] == ""
+    assert "found by then" in (await site_map(monkeypatch, 1.1, many, timeout=4.5))[1]
 
 
 @pytest.mark.parametrize("took,links", [(None, []), (33.1, ["https://docs.example/"])])
