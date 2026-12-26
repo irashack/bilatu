@@ -177,3 +177,32 @@ async def test_research_leaves_out_a_page_that_redirected_off_the_asked_sites():
     assert [s["url"] for s in out["sources"]] == ["https://docs.example/b"]
     assert out["unavailable"] == [{"url": "https://docs.example/a", "reason": "other_site"}]
     await state.client.aclose()
+
+
+def test_a_bad_entry_does_not_switch_a_domain_filter_off():
+    assert host_matches("https://evil.example/", ["http://[bad/", "evil.example"])
+    assert host_matches("https://evil.example/", ["https://evil.example./"])
+    assert host_matches("https://a.evil.example/", ["https://*.evil.example"])
+    # A browser reads the backslash as a slash and opens evil.example.
+    assert not host_matches("https://evil.example\\@python.example/", ["python.example"])
+    assert host_matches("https://evil.example\\@python.example/", ["evil.example"])
+    assert not host_matches("https://notevil.example/", ["evil.example"]) and not host_matches("nonsense", [""])
+
+
+def test_a_word_in_every_link_counts_when_no_other_is_found():
+    links = ["https://docs.example/api/v1", "https://docs.example/api/v2"]
+    assert matching_links(links, "api pricing") == links
+
+
+async def test_crawl_leaves_out_bad_addresses_and_does_not_name_its_backend():
+    pages = [("https://docs.example/ok", PAGES[0][1]), ("http://[bad", PAGES[0][1]), ("", PAGES[0][1])]
+    out = await tool(crawl_routes(pages), "crawl", {"url": "https://docs.example/"})
+    assert [p["url"] for p in out["pages"]] == ["https://docs.example/ok"] and out["skipped"] == 2
+    with pytest.raises(ToolError, match="the crawl failed") as err:
+        await tool({("pia-crw", "/v1/crawl"): lambda r: httpx.Response(500)}, "crawl", {"url": "https://docs.example/"})
+    assert "pia-crw" not in str(err.value)
+
+
+def test_addresses_without_a_name_are_scrubbed():
+    from bilatu.backends import _scrub
+    assert _scrub("bad key at 10.0.0.5:9377 or [::1]:9377") == "bad key at <host> or <host>"

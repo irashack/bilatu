@@ -62,8 +62,10 @@ def path_filter(include: list[str] | None, exclude: list[str] | None) -> PathFil
 
 def matching_links(links: list[str], search: str) -> list[str]:
     """The links with a word of `search` in their URL, those with the most words first. A word in
-    every link (the site's own name) tells them apart no better than none, unless it is the only one."""
+    every link (the site's own name) tells them apart no better than none, unless no other word is found."""
     words = set(re.findall(r"\w+", search.lower()))
-    words = {word for word in words if not all(word in link.lower() for link in links)} or words
+    telling = {word for word in words if not all(word in link.lower() for link in links)}
+    if any(word in link.lower() for word in telling for link in links):
+        words = telling
     scored = [(sum(word in link.lower() for word in words), link) for link in links]
     return [link for score, link in sorted(scored, key=lambda pair: -pair[0]) if score]

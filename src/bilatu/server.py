@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__
-from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, SearXNG, judge
+from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, SearXNG, _scrub, judge
 from .config import Config
 from .convert import off_loop
 from .engines import LaneSearch, SearchDegraded
@@ -531,16 +531,24 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
         url = await check_target(url, cfg.allow_private_targets)
         lane = state.fetcher.crw_lane(site_of(url))
         # crw takes no path filter: it applies to the pages crw returns, so ask for more of them.
-        status, found = await Crw(lane.crw, state.client, lane.backend_key("crw")).crawl_job(
-            url, 50 if paths else limit, max(0, min(depth, 3)))
+        try:
+            status, found = await Crw(lane.crw, state.client, lane.backend_key("crw")).crawl_job(
+                url, 50 if paths else limit, max(0, min(depth, 3)))
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            # Said without the backend's address.
+            raise ToolError(_scrub(f"the crawl failed ({type(exc).__name__}: {exc})")[:300]) from None
         pages, skipped = [], 0
         for p in found:
             try:
-                await check_landing(p["landed"], cfg.allow_private_targets)
-            except TargetRefused:
+                kept = [(urlsplit(u).path or "/")[:2048] for u in (p["url"], p["landed"])]
+                for address in {p["url"], p["landed"]}:
+                    if not address.startswith(("http://", "https://")):
+                        raise ValueError("no address")
+                    await check_landing(address, cfg.allow_private_targets)
+            except (TargetRefused, ValueError):
                 skipped += 1
                 continue
-            if (not all(paths.keep((urlsplit(u).path or "/")[:2048]) for u in (p["url"], p["landed"]))
+            if (not all(paths.keep(path) for path in kept)
                     or judge(200, p["markdown"], min_chars=cfg.min_content_chars)):
                 skipped += 1
                 continue

@@ -882,7 +882,8 @@ def snapshot_markdown(snapshot: str) -> str:
 
 _URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>()]+")
 # A sidecar named by host and port alone, as httpx and proxies print it ("crw:3000").
-_HOST_PORT = re.compile(r"\b(?=[a-zA-Z0-9.-]*[a-zA-Z])[a-zA-Z0-9][a-zA-Z0-9.-]*:\d{2,5}\b")
+_HOST_PORT = re.compile(r"\b(?=[a-zA-Z0-9.-]*[a-zA-Z])[a-zA-Z0-9][a-zA-Z0-9.-]*:\d{2,5}\b|"
+                        r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\b|\[[0-9a-fA-F:.]{2,45}\](?::\d{2,5}\b)?")
 
 
 def _scrub(text: str) -> str:

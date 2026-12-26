@@ -181,18 +181,21 @@ def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> li
     return list(rows_by_url.values())
 
 
+def _host(url: str) -> str:
+    """The host a browser opens for `url` (it reads a backslash as a slash), or ""."""
+    try:
+        return (urlsplit(url.strip().replace("\\", "/")).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
 def host_matches(url: str, domains) -> bool:
     """Whether `url` is on one of `domains` or a subdomain: bare names, `*.name` or URLs."""
-    try:
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
-        for domain in domains:
-            domain = domain.lower().strip().removeprefix("*.").rstrip(".")
-            if "//" in domain:
-                domain = urlsplit(domain).hostname or domain
-            if domain and (host == domain or host.endswith("." + domain)):
-                return True
-    except ValueError:
-        pass
+    host = _host(url)
+    for domain in domains:
+        name = _host(domain if "//" in domain else "//" + domain).removeprefix("*.")
+        if name and host and (host == name or host.endswith("." + name)):
+            return True
     return False
 
 
