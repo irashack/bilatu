@@ -191,6 +191,7 @@ class Crawl:
     status: str = "scraping"
     data: list[dict] = field(default_factory=list)
     error: str = ""
+    coverage: dict = field(default_factory=dict)
     finished: float = 0.0
     task: asyncio.Task | None = None
 
@@ -466,14 +467,11 @@ class Firecrawl:
         return await check_target(raw, self.cfg.allow_private_targets)
 
     def _expire(self) -> None:
-        """Forget finished crawls past their expiry; past CRAWLS_KEPT, the oldest finished first."""
+        """Forget finished crawls past their expiry."""
         now = time.time()
         for job_id, job in list(self.crawls.items()):
             if job.status != "scraping" and job.expires < now:
                 del self.crawls[job_id]
-        finished = sorted((j for j in self.crawls.values() if j.status != "scraping"), key=lambda j: j.finished)
-        for job in finished[:max(0, len(self.crawls) - CRAWLS_KEPT + 1)]:
-            del self.crawls[job.id]
 
     async def crawl(self, body: dict, version: int, request: Request) -> dict:
         url = await self._target(body)
@@ -482,7 +480,7 @@ class Firecrawl:
         running = [j for j in self.crawls.values() if j.status == "scraping"]
         if sum(1 for j in running if hmac.compare_digest(j.client, owner)) >= CRAWLS_PER_TOKEN:
             raise FirecrawlError(429, f"this token already runs {CRAWLS_PER_TOKEN} crawls: wait for one to finish")
-        if len(running) >= CRAWLS_AT_ONCE or len(self.crawls) >= CRAWLS_KEPT:
+        if len(running) >= CRAWLS_AT_ONCE or len(running) >= CRAWLS_KEPT:
             raise FirecrawlError(429, "too many crawls at once: wait for one to finish")
         paths = _path_filter(body)
         limit = _int(body, "limit", 10, 1, MAX_CRAWL_PAGES)
@@ -538,6 +536,7 @@ class Firecrawl:
                     doc["metadata"] = {"title": title_of(markdown, ""), "sourceURL": p["url"],
                                        "url": p["landed"], "statusCode": 200}
                     job.data.append(doc)
+                job.coverage = paths.coverage()
                 if status == "completed":
                     job.end("completed")
                 elif status == "timeout":
@@ -553,6 +552,10 @@ class Firecrawl:
                 log.info("crawl of %s failed: %s", site_of(url), type(exc).__name__)
                 job.end("failed", "the crawl failed")
 
+        # Only a validated new job needs a slot. Lookups never evict unexpired jobs.
+        if len(self.crawls) >= CRAWLS_KEPT:
+            oldest = min((j for j in self.crawls.values() if j.status != "scraping"), key=lambda j: j.finished)
+            del self.crawls[oldest.id]
         self.crawls[job.id] = job
         job.task = asyncio.create_task(run())
         base = str(request.base_url).rstrip("/")
@@ -573,6 +576,7 @@ class Firecrawl:
         out = {"success": True, "status": job.status, "total": len(job.data), "completed": len(job.data),
                "creditsUsed": 0, "expiresAt": _iso(job.expires), "next": None,
                "data": job.data if job.status != "scraping" else []}
+        out.update(job.coverage)
         if job.error:
             out["error"] = job.error
         return out
@@ -582,7 +586,7 @@ class Firecrawl:
         if job.task is not None and not job.task.done():
             job.task.cancel()
         job.end("cancelled")
-        return {"success": True, "status": "cancelled"}
+        return {"success": True, "status": job.status}
 
 
 def _owner(request: Request) -> str:

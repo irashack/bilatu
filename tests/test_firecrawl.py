@@ -165,6 +165,52 @@ def _wait(c, job, headers):
     return s
 
 
+def test_lookup_at_capacity_only_evicts_for_a_new_job(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from bilatu import firecrawl
+
+    monkeypatch.setattr(firecrawl, "CRAWLS_KEPT", 1)
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, ROUTES)) as c:
+        def start():
+            return c.post("/v2/crawl", json={"url": "https://docs.example/"}, headers=auth).json()["id"]
+
+        job = start()
+        assert _wait(c, job, auth)["status"] == "completed"
+        assert c.post("/v2/crawl", json={"url": "https://docs.example/", "limit": "bad"}, headers=auth).status_code == 400
+        assert c.get(f"/v2/crawl/{job}", headers=auth).status_code == 200
+        assert _wait(c, start(), auth)["status"] == "completed"
+        assert c.get(f"/v2/crawl/{job}", headers=auth).status_code == 404
+
+
+def test_cancel_finished_crawl_returns_existing_status(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, ROUTES)) as c:
+        job = c.post("/v2/crawl", json={"url": "https://docs.example/"}, headers=auth).json()["id"]
+        assert _wait(c, job, auth)["status"] == "completed"
+        assert c.delete(f"/v2/crawl/{job}", headers=auth).json()["status"] == "completed"
+
+
+@pytest.mark.parametrize("path", ["/map", "/crawl", "/v2/crawl"])
+def test_filter_timeout_reports_partial_results(tmp_path, monkeypatch, path):
+    from starlette.testclient import TestClient
+    from bilatu import paths
+
+    monkeypatch.setattr(paths, "MATCH_BUDGET", 0.0)
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    field = "includePaths" if path == "/v2/crawl" else "select_paths"
+    with TestClient(_app(tmp_path, monkeypatch, ROUTES)) as c:
+        out = c.post(path, json={"url": "https://docs.example/", field: ["^/"]}, headers=auth).json()
+        if path == "/v2/crawl":
+            out = _wait(c, out["id"], auth)
+            assert out["data"] == []
+        else:
+            assert out["results"] == []
+        assert out["partial"] and "path filter" in out["warning"]
+
+
 def test_crawls_belong_to_tokens_not_names(tmp_path, monkeypatch):
     """Two tokens under one name are still two owners, for status and for cancel."""
     from starlette.testclient import TestClient

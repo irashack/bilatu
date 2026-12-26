@@ -314,22 +314,22 @@ class Tavily:
             if no_domains and host_matches(url, no_domains):
                 return False
             return external or site_of(url) == base_site
-        return keep
+        return keep, paths
 
-    async def _start(self, body: dict) -> tuple[str, Crw]:
+    async def _target(self, body: dict) -> str:
         raw = str(body.get("url") or "").strip()
         if not raw:
             raise TavilyError(400, "url is required")
         if "://" not in raw:
             raw = "https://" + raw
-        url = await check_target(raw, self.cfg.allow_private_targets)
-        lane = self.state.fetcher.crw_lane(site_of(url))
-        return url, Crw(lane.crw, self.state.client, lane.backend_key("crw"))
+        return await check_target(raw, self.cfg.allow_private_targets)
 
     async def crawl(self, body: dict) -> dict:
         started = time.monotonic()
-        url, crw = await self._start(body)
-        keep = self._keep(body, url)
+        url = await self._target(body)
+        lane = self.state.fetcher.crw_lane(site_of(url))
+        crw = Crw(lane.crw, self.state.client, lane.backend_key("crw"))
+        keep, paths = self._keep(body, url)
         limit = _int(body, "limit", 50, 1, 50)
         depth = _int(body, "max_depth", 1, 0, 3)
         fmt = "text" if body.get("format") == "text" else "markdown"
@@ -351,21 +351,22 @@ class Tavily:
             if body.get("include_favicon"):
                 row["favicon"] = _favicon(p["url"])
             results.append(row)
-        return self._envelope(started, base_url=url, results=results)
+        return self._envelope(started, base_url=url, results=results, **paths.coverage())
 
     async def map(self, body: dict) -> dict:
         started = time.monotonic()
-        url, _ = await self._start(body)
+        url = await self._target(body)
         limit = _int(body, "limit", 50, 1, 1000)
-        keep = self._keep(body, url)
+        keep, paths = self._keep(body, url)
         filtered = any(body.get(k) for k in ("select_paths", "exclude_paths", "select_domains",
                                               "exclude_domains")) or body.get("allow_external") is False
         # Ask the backend for no more than is needed: Tavily's clients expect map to stop at
         # `limit` and answer fast. A filter needs a few spare links to choose from.
         want = min(1000, limit * 5) if filtered else limit
         timeout = min(_seconds(body, ("timeout",), 30), 110)
-        links = [u for u in (await self.state.site_map(url, want, timeout))[0] if u and keep(u)]
-        return self._envelope(started, base_url=url, results=links[:limit])
+        found, missing = await self.state.site_map(url, want, timeout)
+        links = [u for u in found if u and keep(u)]
+        return self._envelope(started, base_url=url, results=links[:limit], **paths.coverage(missing))
 
 
 def register(mcp, state) -> None:

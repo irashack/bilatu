@@ -142,6 +142,22 @@ def test_key_in_body_and_errors(app):
         assert c.get("/v1/search", params={"q": "x"}).status_code == 401
 
 
+def test_map_without_crw_returns_page_links_and_warning(monkeypatch):
+    from bilatu.config import Lane
+
+    html = '<html><body><p>' + 'More documentation. ' * 12 + '</p><a href="/guide">Guide</a></body></html>'
+    routes = {("reader", "/scrape"): lambda r: httpx.Response(200, json={"html": html, "status": 200})}
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kw: real(transport=transport(routes, []), **kw))
+    with TestClient(server.asgi_app(cfg(lanes=(Lane("only", trawl="http://reader"),)))) as c:
+        body = {"url": "https://docs.example/"}
+        result = c.post("/map", json=body)
+        assert result.status_code == 200
+        assert result.json()["results"] == ["https://docs.example/guide"]
+        assert result.json()["partial"] and "page itself" in result.json()["warning"]
+        assert c.post("/crawl", json=body).status_code == 502
+
+
 def test_map_asks_for_limit_and_falls_back_to_page_links(app):
     """A large site's crw map can outlast the client: ask for `limit`, and on a timeout use the
     links on the page itself (docs.python.org timed out)."""
