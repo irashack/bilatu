@@ -158,7 +158,7 @@ PAYWALL = re.compile(
     r"(?:for|to|reserved for|exclusive to) (?:paid |paying |registered )?(?:subscribers|members)|"
     r"you(?:'|’)?(?:ve| have) (?:(?:reached|hit|used(?: up)?) (?:all )?(?:of )?(?:your|the) (?:\w+ ){0,3}article limit|"
     r"(?:read|used(?: up)?) (?:all )?(?:of )?your (?:\w+ ){0,3}free (?:\w+ )?(?:articles?|stor(?:y|ies))\b)|"
-    r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:this|the full|the rest of this) (?:article|story|post)", re.I)
+    r"keep reading with a (?:[\w-]+ )?free trial|unlock (?:(?:just |only )?this|the full|the rest of this) (?:article|story|post)\b(?!['’]s)", re.I)
 # Longer than this, the page is taken as the whole article with an offer under it.
 TEASER_CHARS = 4000
 
@@ -478,8 +478,21 @@ class Crw:
         except httpx.HTTPError:
             pass
 
+    @staticmethod
+    def map_seconds(timeout: float) -> int:
+        """The time crw is given for a map: whole seconds, and enough to look at all."""
+        return max(3, int(timeout))
+
+    @classmethod
+    def map_ends(cls, timeout: float) -> float:
+        """Seconds after which crw stops looking for links and answers with those it has."""
+        return cls.map_seconds(timeout) - 2
+
     async def map(self, url: str, limit: int = 200, timeout: float = 60) -> list[str]:
-        r = await self.client.post(f"{self.base}/v1/map", headers=self.headers, json={"url": url, "limit": limit}, timeout=timeout)
+        """The site's links, or those found by map_ends(). Without `timeout` in the request crw goes
+        on for 120 s, and hanging up on it loses every link."""
+        r = await self.client.post(f"{self.base}/v1/map", headers=self.headers, timeout=timeout,
+                                   json={"url": url, "limit": limit, "timeout": self.map_seconds(timeout)})
         r.raise_for_status()
         d = r.json()
         links = d.get("links") or (d.get("data") or {}).get("links") or []

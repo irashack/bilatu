@@ -364,7 +364,7 @@ class Tavily:
         # `limit` and answer fast. A filter needs a few spare links to choose from.
         want = min(1000, limit * 5) if filtered else limit
         timeout = min(_seconds(body, ("timeout",), 30), 110)
-        links = [u for u in await self.state.site_map(url, want, timeout) if u and keep(u)]
+        links = [u for u in (await self.state.site_map(url, want, timeout))[0] if u and keep(u)]
         return self._envelope(started, base_url=url, results=links[:limit])
 
 

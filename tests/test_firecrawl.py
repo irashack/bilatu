@@ -388,3 +388,23 @@ def test_failed_steps_do_not_name_sidecars(tmp_path, monkeypatch):
         assert r.status_code == 502 and r.json()["tried"]
         for name in ("gluetun", "8888", "nord-proxy", "1080"):
             assert name not in r.text
+
+
+def test_map_warns_when_links_may_be_missing(app, monkeypatch):
+    from starlette.testclient import TestClient
+    answers = {}
+
+    async def site_map(self, url, want, timeout):
+        return [f"https://docs.example/p{i}" for i in range(answers["links"] or want)], answers["missing"]
+    monkeypatch.setattr(server.State, "site_map", site_map)
+    with TestClient(app) as c:
+        def warning(links, missing, **body):
+            answers.update(links=links, missing=missing)
+            r = c.post("/v2/map", json={"url": "https://docs.example/", "limit": 2, **body},
+                       headers={"Authorization": f"Bearer {TOKEN}"})
+            assert r.status_code == 200 and r.json()["success"]
+            return r.json().get("warning")
+        assert warning(2, "") is None and warning(3, "", search="p1") is None
+        assert warning(2, "too large") == "too large"
+        # A search looks among limit * 5 links: the one it wants may come after them.
+        assert warning(None, "", search="pricing") == "only the first 10 links of the site were searched"

@@ -102,6 +102,72 @@ async def test_map_search_finds_a_page_past_the_limit():
         await tool(routes, "map_site", {**args, "search": "pricing"})
 
 
+async def site_map(monkeypatch, took, links, page="[Guide](/guide) [Home](/)", want=1000, timeout=45):
+    """State.site_map against a crw that answers with `links` after `took` seconds (None: never)."""
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    asked = []
+
+    def crw(r):
+        asked.append(json.loads(r.content))
+        if took is None:
+            raise httpx.ReadTimeout("", request=r)
+        clock[0] += took
+        return httpx.Response(200, json={"success": True, "data": {"links": links}})
+
+    routes = {("pia-crw", "/v1/map"): crw, ("pia-crw", "/v1/scrape"): lambda r: httpx.Response(200, json={
+        "success": True, "data": {"markdown": LONG + page, "metadata": {"statusCode": 200}}})}
+    _, state = server.build(cfg())
+    await state.client.aclose()
+    async with httpx.AsyncClient(transport=transport(routes, [])) as client:
+        state.client = state.fetcher.client = client
+        return *await state.site_map("https://docs.example/", want, timeout=timeout), asked
+
+
+async def test_a_large_site_is_mapped_as_far_as_the_time_goes(monkeypatch):
+    many = [f"https://docs.example/p{i}" for i in range(300)]
+    links, missing, asked = await site_map(monkeypatch, 33.1, many)
+    assert links == many and "found by then" in missing
+    assert asked == [{"url": "https://docs.example/", "limit": 1000, "timeout": 35}], "crw must know when to stop"
+    # Done in time, or as many as were asked for: nothing is known to be missing.
+    assert (await site_map(monkeypatch, 9, many))[1] == ""
+    assert (await site_map(monkeypatch, 33.1, many, want=300))[:2] == (many, "")
+    # A short limit: crw stops after 1 s, and an answer before that is a whole one.
+    assert (await site_map(monkeypatch, 0.6, many, timeout=4.5))[1] == ""
+    assert "found by then" in (await site_map(monkeypatch, 1.1, many, timeout=4.5))[1]
+
+
+@pytest.mark.parametrize("took,links", [(None, []), (33.1, ["https://docs.example/"])])
+async def test_a_site_that_cannot_be_mapped_gives_the_page_s_own_links(monkeypatch, took, links):
+    found, missing, _ = await site_map(monkeypatch, took, links)
+    assert "https://docs.example/guide" in found and len(found) == len(set(found))
+    assert "only the links on the page itself" in missing
+
+
+async def test_map_site_says_when_links_are_missing(monkeypatch):
+    async def cut_short(self, url, want, timeout):
+        return ["https://docs.example/", "https://docs.example/api/auth"], "too large"
+    monkeypatch.setattr(server.State, "site_map", cut_short)
+    mcp, state = server.build(cfg())
+    try:
+        args = {"url": "https://docs.example/"}
+        for search, result in (("", ["https://docs.example/", "https://docs.example/api/auth"]), ("auth", ["https://docs.example/api/auth"])):
+            answer = await mcp.call_tool("map_site", {**args, "search": search})
+            wanted = {"result": result, "partial": True, "note": "too large"}
+            assert answer.structured_content == wanted and json.loads(answer.content[0].text) == wanted
+        with pytest.raises(ToolError, match=r"none of the 2 links.*not every link was seen \(too large\), so the page may still exist"):
+            await mcp.call_tool("map_site", {**args, "search": "pricing"})
+
+        async def whole(self, url, want, timeout):
+            return ["https://docs.example/"] * (want if want == 1000 else 1), ""
+        monkeypatch.setattr(server.State, "site_map", whole)
+        assert (await mcp.call_tool("map_site", args)).structured_content == {"result": ["https://docs.example/"]}
+        answer = await mcp.call_tool("map_site", {**args, "search": "docs", "limit": 1})
+        assert answer.structured_content["note"] == "only the first 1000 links of the site were searched"
+    finally:
+        await state.client.aclose()
+
+
 def crawl_routes(pages, status="completed", asked=None):
     def start(r):
         if asked is not None:

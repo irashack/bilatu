@@ -441,14 +441,19 @@ class Firecrawl:
         timeout = _timeout_seconds(body, 30000)
         want = min(MAX_MAP, limit * 5) if search else limit
         try:
-            found = await asyncio.wait_for(self.state.site_map(url, want, timeout), timeout)
+            found, missing = await asyncio.wait_for(self.state.site_map(url, want, timeout), timeout)
         except asyncio.TimeoutError:
             raise FirecrawlError(408, f"timed out after {timeout:g} seconds")
         links = [u for u in found if isinstance(u, str) and u and _host_ok(u, url, subdomains, external=False)]
         if search:
             links = matching_links(links, search)
+            if len(found) >= want:
+                missing = f"only the first {want} links of the site were searched"
         links = links[:limit]
-        return {"success": True, "links": links if version == 1 else [{"url": u} for u in links]}
+        out = {"success": True, "links": links if version == 1 else [{"url": u} for u in links]}
+        if missing:
+            out["warning"] = missing
+        return out
 
     # --- POST /v1/crawl, /v2/crawl and the job's status --------------------------------------
 
