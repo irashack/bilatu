@@ -81,7 +81,8 @@ Bilatu's tools come from its MCP server: `search`, `research`, `fetch`, `crawl`,
 - **`partial: true`** means part of the page was not read, and `note` says why, such as a paywall after the
   first paragraphs. Look for the rest elsewhere rather than answering from the start alone. A `crawl`
   or `map_site` with `partial: true` did not see the whole site: a page missing from it may still exist.
-- **A long text without headings** (a transcript): pass `offset` with the `next_offset` you got.
+- **A long text without headings** (a transcript): pass `offset` with the `next_offset` you got, in
+  `fetch` or `browse_read`.
   `include_links=true` lists a page's links, to follow a claim to its source.
 - **Videos, threads, Q&A.** A YouTube URL returns the description and transcript; a Reddit
   thread a comment tree with "served N of M"; a Stack Exchange question its answers by votes.
