@@ -265,3 +265,21 @@ def test_map_answers_within_its_timeout_when_crw_and_the_page_hang(tmp_path, mon
         started = time.monotonic()
         r = client.post("/map", json={"url": "https://docs.example/", "timeout": 3})
     assert time.monotonic() - started < 6 and r.status_code >= 400
+
+
+@pytest.mark.parametrize("status, code", [("failed", 502), ("cancelled", 502), ("timeout", 504), ("completed", 200)])
+def test_tavily_crawl_terminal_status(app, monkeypatch, status, code):
+    from bilatu.backends import Crw
+
+    async def job(*args):
+        return status, []
+
+    monkeypatch.setattr(Crw, "crawl_job", job)
+    with TestClient(app) as c:
+        r = c.post("/crawl", json={"url": "https://docs.example/"},
+                   headers={"Authorization": "Bearer tvly-bilatu-123"})
+    assert r.status_code == code
+    if code == 200:
+        assert r.json()["results"] == []
+    else:
+        assert r.json()["detail"]["error"]

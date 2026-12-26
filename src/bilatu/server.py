@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__
-from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, Page, SearXNG, _scrub, judge, snapshot_markdown
+from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, Page, SearXNG, _scrub, readable_crawl_page, snapshot_markdown
 from .config import Config
 from .convert import off_loop
 from .engines import LaneSearch, SearchDegraded
@@ -650,7 +650,7 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                 skipped += 1
                 continue
             if (not all(paths.keep(path) for path in kept)
-                    or judge(200, p["markdown"], min_chars=cfg.min_content_chars)):
+                    or not readable_crawl_page(p, cfg.min_content_chars)):
                 skipped += 1
                 continue
             pages.append(p)

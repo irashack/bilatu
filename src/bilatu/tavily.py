@@ -18,7 +18,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, judge
+from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, readable_crawl_page
 from .convert import off_loop
 from .engines import SearchDegraded
 from .markup import IMAGE, LINK
@@ -335,7 +335,11 @@ class Tavily:
         limit = _int(body, "limit", 50, 1, 50)
         depth = _int(body, "max_depth", 1, 0, 3)
         fmt = "text" if body.get("format") == "text" else "markdown"
-        pages = await crw.crawl(url, limit, depth)
+        status, pages = await crw.crawl_job(url, limit, depth)
+        if status == "timeout":
+            raise TavilyError(504, "the crawl timed out")
+        if status != "completed":
+            raise TavilyError(502, "the crawl was canceled" if status == "cancelled" else "the crawl failed")
         results = []
         for p in pages:
             # The page a redirect landed on is held to the same host and path filters.
@@ -346,7 +350,7 @@ class Tavily:
                 await check_landing(p["landed"], self.cfg.allow_private_targets)
             except TargetRefused:
                 continue
-            if judge(200, p["markdown"], min_chars=self.cfg.min_content_chars):
+            if not readable_crawl_page(p, self.cfg.min_content_chars):
                 continue
             row = {"url": p["url"], "raw_content": _as_text(p["markdown"]) if fmt == "text" else p["markdown"],
                    "images": _images(p["markdown"], p["url"]) if body.get("include_images") else []}

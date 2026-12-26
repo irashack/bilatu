@@ -408,3 +408,23 @@ def test_map_warns_when_links_may_be_missing(app, monkeypatch):
         assert warning(2, "too large") == "too large"
         # A search looks among limit * 5 links: the one it wants may come after them.
         assert warning(None, "", search="pricing") == "only the first 10 links of the site were searched"
+
+
+async def test_individual_crawl_status_codes(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from test_site_focus import tool
+
+    url = "https://docs.example/"
+    data = [{"metadata": {"sourceURL": url + str(code), "statusCode": code}, "markdown": PAGE}
+            for code in (404, 410, 203, None)]
+    routes = {**ROUTES, ("pia-crw", "/v1/crawl/job1"): lambda r: httpx.Response(
+        200, json={"status": "completed", "data": data})}
+    result = await tool(routes, "crawl", {"url": url})
+    assert result["skipped"] == 2 and len(result["pages"]) == 2
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    with TestClient(_app(tmp_path, monkeypatch, routes)) as c:
+        rows = c.post("/crawl", json={"url": url}, headers=auth).json()["results"]
+        assert [r["url"] for r in rows] == [url + "203", url + "None"]
+        job = c.post("/v2/crawl", json={"url": url}, headers=auth).json()["id"]
+        docs = _wait(c, job, auth)["data"]
+        assert [doc["metadata"]["statusCode"] for doc in docs] == [203, 200]
