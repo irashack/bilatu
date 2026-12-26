@@ -18,9 +18,10 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .backends import BACKEND_BUSY, RETRYABLE, Crw, html_text, readable_crawl_page
+from .backends import BACKEND_BUSY, RETRYABLE, AnswerTooLarge, Crw, html_text, readable_crawl_page
 from .convert import off_loop
 from .engines import SearchDegraded
+from .limits import CRAWL_WAIT_SECONDS, Busy
 from .markup import IMAGE, LINK
 from .guard import TargetRefused, check_landing, check_target, site_of
 from .paths import MAX_PATTERN_CHARS, MAX_PATTERNS, PathFilter, PatternError
@@ -149,18 +150,19 @@ class Tavily:
 
     # --- shared ----------------------------------------------------------------------------
 
-    async def body_of(self, request: Request) -> dict:
+    async def body_of(self, request: Request) -> tuple[dict, str]:
+        """The request's body, and whose token came with it (server.token_id)."""
         try:
             body = await request.json()
         except (ValueError, RecursionError):
             raise TavilyError(400, "the body must be a JSON object")
         if not isinstance(body, dict):
             raise TavilyError(400, "the body must be a JSON object")
-        from .server import token_from
+        from .server import ANYONE, token_from, token_id
         token = token_from(request.headers.get("authorization", "")) or str(body.get("api_key") or "")
         if self.state.authorized(token) is None:
             raise TavilyError(401, "Unauthorized: missing or invalid API key.")
-        return body
+        return body, token_id(token) if self.state.tokens else ANYONE
 
     async def read(self, url: str, fmt: str, timeout: float) -> tuple[str, list[str]]:
         """A page's text in Tavily's format, and its image URLs. Raises on any failure."""
@@ -326,7 +328,7 @@ class Tavily:
             raw = "https://" + raw
         return await check_target(raw, self.cfg.allow_private_targets)
 
-    async def crawl(self, body: dict) -> dict:
+    async def crawl(self, body: dict, owner: str) -> dict:
         started = time.monotonic()
         url = await self._target(body)
         lane = self.state.fetcher.crw_lane(site_of(url))
@@ -335,7 +337,13 @@ class Tavily:
         limit = _int(body, "limit", 50, 1, 50)
         depth = _int(body, "max_depth", 1, 0, 3)
         fmt = "text" if body.get("format") == "text" else "markdown"
-        status, pages = await crw.crawl_job(url, limit, depth)
+        try:
+            async with self.state.crawl_slots.hold(owner, CRAWL_WAIT_SECONDS):
+                status, pages = await crw.crawl_job(url, limit, depth)
+        except Busy:
+            raise TavilyError(429, "other crawls are still running: try again shortly")
+        except AnswerTooLarge as exc:
+            raise TavilyError(502, f"{exc}: ask for fewer pages")
         if status == "timeout":
             raise TavilyError(504, "the crawl timed out")
         if status != "completed":
@@ -381,8 +389,8 @@ def register(mcp, state) -> None:
     def route(path: str, handler):
         async def endpoint(request: Request) -> Response:
             try:
-                body = await api.body_of(request)
-                return JSONResponse(await handler(body))
+                body, owner = await api.body_of(request)
+                return JSONResponse(await (handler(body, owner) if handler == api.crawl else handler(body)))
             except TavilyError as exc:
                 return _error(exc.status, str(exc))
             except TargetRefused as exc:
