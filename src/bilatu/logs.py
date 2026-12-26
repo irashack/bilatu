@@ -34,9 +34,11 @@ def _redact(value):
 
 def configure(level: str = "info", log_requests: bool = False) -> None:
     """Bilatu's loggers at `level`; HTTP client loggers at WARNING, or INFO with redacted URLs when
-    `log_requests` (their DEBUG output, which carries headers and bodies, is never turned on)."""
+    `log_requests` (their DEBUG output, which carries headers and bodies, is never turned on), as the MCP library's."""
     logging.basicConfig(format=FORMAT)
     logging.getLogger().setLevel(getattr(logging, level.upper()))
+    # The MCP library's DEBUG lines carry whole requests, with their queries and URLs.
+    logging.getLogger("mcp").setLevel(max(logging.INFO, logging.getLogger().level))
     for name in ("httpx", "httpx2", "httpcore"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO if log_requests and name in ("httpx", "httpx2") else logging.WARNING)

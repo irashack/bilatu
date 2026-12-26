@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
+from .guard import host_of
+
 _TRACKING = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
     "utm_source_platform", "utm_creative_format", "utm_marketing_tactic",
@@ -184,7 +186,7 @@ def combine_results(lists: list[list[dict]], *, rank_fusion: bool = False) -> li
 def _host(url: str) -> str:
     """The host a browser opens for `url` (it reads a backslash as a slash), or ""."""
     try:
-        return (urlsplit(url.strip().replace("\\", "/")).hostname or "").lower().rstrip(".")
+        return host_of(url.strip().replace("\\", "/"))
     except ValueError:
         return ""
 
@@ -285,7 +287,7 @@ class SearchOptions:
             if host_matches(row["url"], self.prefer_domains):
                 return 2
             try:
-                host = (urlsplit(row["url"]).hostname or "").rstrip(".")
+                host = host_of(row["url"])
             except ValueError:
                 return 0
             if self.prefer_official and (host in _OFFICIAL_HOSTS or host.endswith(".gov")):

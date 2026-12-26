@@ -198,7 +198,7 @@ async def test_every_part_of_a_long_snapshot_can_be_read():
         assert out["has_more"] and got.endswith("\n")
         while offset is not None:
             more = await call("browse_snapshot", tab_id="t1", offset=offset)
-            got += more.split("written by the site]\n", 1)[1].split("\n[end of page content]")[0]
+            got += more.split("written by the site]\n", 1)[1].split("\n[end of page content ")[0]
             m = re.search(r"\[more: browse_snapshot offset=(\d+)\]$", more)
             offset = int(m[1]) if m else None
         assert got == text
