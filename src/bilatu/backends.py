@@ -695,29 +695,8 @@ class Camofox:
     async def snapshot_all(self, tab: str, pages: int = 4) -> tuple[str, str, bool]:
         """Up to `pages` windows of the tab's snapshot, joined, the URL it is on, and whether that
         is the whole snapshot (False when the window cap was reached or a later window failed)."""
-        parts, url, offset = [], "", 0
-        for _ in range(pages):
-            try:
-                r = await self.client.get(f"{self.base}/tabs/{tab}/snapshot",
-                                          params={"userId": self.user, "offset": offset}, headers=self.headers,
-                                          timeout=60)
-                r.raise_for_status()
-                d = r.json()
-                if not isinstance(d, dict):
-                    raise ValueError("snapshot is not an object")
-            except (httpx.HTTPError, ValueError):
-                if not parts:
-                    raise
-                return "\n".join(parts), url, False
-            parts.append(str(d.get("snapshot") or ""))
-            url = url or str(d.get("url") or "")
-            nxt = d.get("nextOffset")
-            if not d.get("hasMore"):
-                return "\n".join(parts), url, True
-            if not isinstance(nxt, int) or nxt <= offset:
-                return "\n".join(parts), url, False
-            offset = nxt
-        return "\n".join(parts), url, False
+        info = await self.whole_snapshot(tab, pages, automatic=True)
+        return info["snapshot"], info["url"], info["whole"]
 
     async def snapshot(self, tab: str, offset: int = 0) -> tuple[str, str]:
         """The tab's snapshot and the URL it is on."""
@@ -738,31 +717,57 @@ class Camofox:
         has_more = bool(d.get("hasMore")) and isinstance(nxt, int) and nxt > offset
         info = {"snapshot": str(d.get("snapshot") or d.get("tree") or ""), "url": str(d.get("url") or ""),
                 "title": str(d.get("title") or ""), "has_more": has_more,
+                "last": not d.get("hasMore"),
                 "total": _int(d.get("totalChars")), "count": _int(d.get("refsCount"))}
         if has_more:
             info["next_offset"] = nxt
         return info
 
-    async def whole_snapshot(self, tab: str, windows: int = SNAPSHOT_WINDOWS) -> dict:
+    async def whole_snapshot(self, tab: str, windows: int = SNAPSHOT_WINDOWS, *, automatic: bool = False) -> dict:
         """The tab's snapshot with its windows put back together, as snapshot_info gives one, and
         `whole`: False when it is longer than `windows` windows, or kept changing while it was read.
         camofox-browser takes a new snapshot for every window and forgets the last one's refs, so the
         windows of a page that changed in between do not fit together: read again, once. A change that
         leaves the length and the end alone goes unseen, so `windows` (offset, hash) lets window_is
-        check one before its refs are used."""
+        check one before its refs are used. Automatic reads need no refs and keep the
+        longest consistent prefix if neither attempt finishes."""
+        best = None
         for _ in range(2):
-            first = info = await self.snapshot_info(tab)
+            try:
+                first = info = await self.snapshot_info(tab)
+            except (httpx.HTTPError, ValueError):
+                if best is None:
+                    raise
+                return best
+            if best is not None and first["url"] != best["url"]:
+                return best
             parts, seen, at, tail = [], [(0, hash(info["snapshot"]))], 0, _window_tail(info, 0)
+            # Also accept independent lines without a marker, repeated tail or total size.
+            plain = automatic and first["has_more"] and not tail and not first["total"]
             while info["has_more"] and len(parts) < windows - 1:
-                parts.append(info["snapshot"][:info["next_offset"] - at])
+                parts.append(info["snapshot"] if plain else info["snapshot"][:info["next_offset"] - at])
                 at = info["next_offset"]
-                info = await self.snapshot_info(tab, at)
-                seen.append((at, hash(info["snapshot"])))
-                if (any(info[k] != first[k] for k in ("url", "total", "count"))
-                        or not info["snapshot"].endswith("\n" + tail)):
+                try:
+                    info = await self.snapshot_info(tab, at)
+                except (httpx.HTTPError, ValueError):
+                    if not automatic:
+                        raise
+                    info = None
+                if (info is None or info["url"] != first["url"] or info["total"] != first["total"]
+                        or (not automatic and info["count"] != first["count"])
+                        or (not plain and not info["snapshot"].endswith("\n" + tail))):
+                    if automatic:
+                        prefix = ("\n" if plain else "").join(parts)
+                        if best is None or len(prefix) > len(best["snapshot"]):
+                            best = {**first, "snapshot": prefix, "whole": False}
+                        if info is None or info["url"] != first["url"]:
+                            return best
                     break
+                seen.append((at, hash(info["snapshot"])))
             else:
-                if info["has_more"]:
+                if plain:
+                    parts.append(info["snapshot"])
+                elif info["has_more"]:
                     parts.append(info["snapshot"][:info["next_offset"] - at])
                 elif not parts:
                     parts.append(info["snapshot"])
@@ -770,10 +775,15 @@ class Camofox:
                     chunk = info["snapshot"][:-len(tail) - 1]
                     missing = first["total"] - at - len(chunk)
                     parts.append(chunk + (tail[-missing:] if missing > 0 else ""))
-                return {**info, "snapshot": "".join(parts), "whole": not info["has_more"], "windows": seen}
+                text = ("\n" if plain else "").join(parts)
+                if not info["last"] and best is not None and len(best["snapshot"]) > len(text):
+                    return best
+                return {**info, "snapshot": text, "whole": info["last"], "windows": seen}
+        if best is not None:
+            return best
         info = await self.snapshot_info(tab)
         text = info["snapshot"][:info["next_offset"]] if info["has_more"] else info["snapshot"]
-        return {**info, "snapshot": text, "whole": not info["has_more"], "windows": []}
+        return {**info, "snapshot": text, "whole": info["last"], "windows": []}
 
     async def window_is(self, tab: str, window: tuple[int, int]) -> bool:
         """Whether one of whole_snapshot's windows still reads the same. The browser's refs are then the
