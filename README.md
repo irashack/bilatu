@@ -340,8 +340,9 @@ client = TavilyClient(api_key="<a Bilatu token>", api_base_url="http://bilatu:80
 client.search("linux kernel release", search_depth="advanced")
 ```
 
-The key may come as `Authorization: Bearer` or as `api_key` in the JSON body. Errors use
-Tavily's shape (`{"detail": {"error": ...}}`, with 400, 401, 502, or 503 for a degraded search). What Bilatu has no
+The key may come as `Authorization: Bearer` or as `api_key` in the JSON body. A request may be 1 MiB long with
+the key in the header and 128 KiB without. Errors use
+Tavily's shape (`{"detail": {"error": ...}}`, with 400, 401, 413, 502, or 503 for a degraded search). What Bilatu has no
 counterpart for is accepted and left out: `include_answer` returns `"answer": null` (Bilatu runs
 no language model), `include_images` returns an empty list, crawl `instructions` and time filters
 are ignored, and `include_usage` reports zero credits.
@@ -365,7 +366,7 @@ fc.scrape("https://example.org", formats=["markdown"])
 
 Errors use Firecrawl's shape (`{"success": false, "error": ...}`): 400 for a bad request or a
 refused address, 401, 403 when every lane was refused (a blocked page), 408 when it ran out of
-time, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
+time, 413 for a request over 1 MiB, 429 for too many crawls at once, 501 when the server has no backend for it, 502 when no
 lane returned the page, 503 (with `Retry-After`) when Bilatu's fetch backends are busy or every search backend failed or found nothing (a v2 search for
 `web` and `news` where only one found something answers with it and a `warning`). The messages are fixed: what a backend said stays in Bilatu's log. Formats Bilatu has no
 counterpart for (`screenshot`, `json`, `summary` and the like) and page

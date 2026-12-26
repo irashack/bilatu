@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 
 import httpx
 
+from .markup import words_only
 from .search import publication_fields
 
 # Words a wall puts near the top of the page it serves instead of the content.
@@ -138,14 +139,19 @@ def readable_chars(text: str) -> int:
     """Letters and digits a reader would see: markup, link targets and image URLs left out."""
     if HTMLISH.search(text[:2000]):
         text = html_text(text)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)          # markdown images
-    text = re.sub(r"\]\([^)]*\)", "]", text)                     # markdown link targets
-    text = re.sub(r"https?://\S+", " ", text)
-    return len(re.findall(r"\w", text))
+    return len(re.findall(r"\w", words_only(text)))
 
 
 # How a browser shows a JSON or plain-text response: a document whose body is one <pre>.
-BROWSER_TEXT_VIEW = re.compile(r"<body[^>]*>\s*<pre[^>]*>(.*?)</pre>\s*(?:<div[^>]*></div>\s*)*</body>", re.S | re.I)
+TEXT_VIEW_START = re.compile(r"<body\b[^<>]*>\s*<pre\b[^<>]*>", re.I)
+TEXT_VIEW_END = re.compile(r"</pre>\s*(?:<div\b[^<>]*></div>\s*)*</body>", re.I)
+
+
+def browser_text(html: str) -> str:
+    """The text of a response that a browser shows in its text view, or ""."""
+    start = TEXT_VIEW_START.search(html)
+    end = TEXT_VIEW_END.search(html, start.end()) if start else None
+    return html[start.end():end.start()].strip() if end else ""
 
 
 # What an article's teaser ends with. Phrases that also stand in the header of an open page
@@ -176,7 +182,7 @@ def not_html(content_type: str, body: str, html: str = "") -> bool:
     ct = content_type.split(";")[0].strip().lower()
     if ct and ct != "text/html" and not ct.endswith("+html") and ct != "application/xhtml+xml":
         return True
-    if html and (m := BROWSER_TEXT_VIEW.search(html[:200000])) and m.group(1).strip():
+    if html and browser_text(html[:200000]):
         return True
     stripped = body.strip()
     if stripped[:1] in "{[" and stripped[-1:] in "}]":
@@ -980,7 +986,7 @@ def snapshot_markdown(snapshot: str) -> str:
         elif text or name:
             out.append(text or name)
     md = " ".join(out)
-    md = re.sub(r"[ \t]*\n[ \t]*", "\n", md)
+    md = re.sub(r"(?<![ \t])[ \t]++\n", "\n", re.sub(r"\n[ \t]+", "\n", md))
     return re.sub(r"\n{3,}", "\n\n", md).strip() + "\n"
 
 
@@ -993,6 +999,6 @@ _HOST_PORT = re.compile(r"\b(?=[a-zA-Z0-9.-]*[a-zA-Z])[a-zA-Z0-9][a-zA-Z0-9.-]*:
 def _scrub(text: str) -> str:
     """Drop every URL and host:port from text a backend or an exception echoes back: those name
     Bilatu's sidecars and their proxies (and sometimes credentials), never anything the caller
-    needs."""
-    text = re.sub(r"//[^/@\s]*@", "//***@", text)
+    needs. An error message is short; of a longer text the start says enough."""
+    text = re.sub(r"//[^/@\s]*@", "//***@", text[:2000])
     return _HOST_PORT.sub("<host>", _URL.sub("<url>", text))
