@@ -299,7 +299,7 @@ def test_camofox_key_sent_on_every_call(tmp_path):
     def ok(r):
         seen.append((r.method, r.url.path, r.headers.get("authorization")))
         if r.url.path.endswith("/snapshot"):
-            return httpx.Response(200, json={"url": "https://example.com/", "snapshot": "- text: hi"})
+            return httpx.Response(200, json={"url": "https://example.com/", "snapshot": "- button \"Hi\" [e1]"})
         if r.url.path.endswith("/screenshot"):
             return httpx.Response(200, content=b"\x89PNG")
         return httpx.Response(200, json={"tabId": "t1"})

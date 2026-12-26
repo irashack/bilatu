@@ -26,25 +26,25 @@ def call(mcp, name, args):
         return text
 
 
-SNAP = {"snapshot": "- heading \"Docs\" [level=1]", "url": "https://docs.example/start", "title": "Docs",
-        "hasMore": True, "nextOffset": 4000}
+SNAP = {"snapshot": "- heading \"Docs\" [level=1]\n" + "- text: a line\n" * 40, "url": "https://docs.example/start",
+        "title": "Docs", "hasMore": False, "nextOffset": None}
 
 
 def test_open_returns_url_title_and_next_offset():
     mcp = build({("camofox", "/tabs"): lambda r: httpx.Response(200, json={"tabId": "t1"}),
                  ("camofox", "/tabs/t1/wait"): lambda r: httpx.Response(200, json={}),
                  ("camofox", "/tabs/t1/snapshot"): lambda r: httpx.Response(200, json=SNAP)})
-    out = call(mcp, "browse_open", {"url": "https://docs.example/"})
+    out = call(mcp, "browse_open", {"url": "https://docs.example/", "max_chars": 500})
     assert out["tab_id"] == "t1" and out["url"] == "https://docs.example/start" and out["title"] == "Docs"
-    assert out["has_more"] is True and out["next_offset"] == 4000
+    assert out["has_more"] is True and out["next_offset"] == len(out["snapshot"]) <= 500
 
 
 def test_snapshot_says_where_the_next_window_starts():
     mcp = build({("camofox", "/tabs/t1/snapshot"): lambda r: httpx.Response(200, json=SNAP)})
-    assert call(mcp, "browse_snapshot", {"tab_id": "t1"}).endswith("[more: browse_snapshot offset=4000]")
-    last = dict(SNAP, hasMore=False, nextOffset=None)
-    mcp = build({("camofox", "/tabs/t1/snapshot"): lambda r: httpx.Response(200, json=last)})
-    assert "[more:" not in call(mcp, "browse_snapshot", {"tab_id": "t1", "offset": 4000})
+    first = call(mcp, "browse_snapshot", {"tab_id": "t1", "max_chars": 500})
+    offset = int(first.rsplit("[more: browse_snapshot offset=", 1)[1].rstrip("]"))
+    assert 400 < offset <= 500
+    assert "[more:" not in call(mcp, "browse_snapshot", {"tab_id": "t1", "offset": offset})
 
 
 class FakeCamofox:

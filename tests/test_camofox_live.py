@@ -142,6 +142,34 @@ async def test_browse_title_and_close_of_an_unknown_tab_in_camoufox():
             await cam.drop_session()
 
 
+async def test_refs_outlive_a_change_in_camoufox():
+    """camofox-browser numbers a snapshot's refs afresh each time; the browse tools' refs stay valid."""
+    import json
+    import re
+
+    from bilatu import server
+    mcp, state = server.build(cfg(camofox=BASE, camofox_key_file=KEY_FILE))
+
+    async def call(name, **args):
+        text = (await mcp.call_tool(name, args)).content[0].text
+        return json.loads(text) if text.startswith("{") else text
+    first = await call("browse_open", url=f"{FILES}/changes.html", session="live-changes")
+    tab = first["tab_id"]
+    try:
+        ref = lambda name: re.search(rf'"{name}" \[(e\d+)\]', first["snapshot"])[1]
+        out = await call("browse_act", tab_id=tab, action="click", ref=ref("Load more"), wait_for="Beta arrived")
+        print(f"snapshot {len(first['snapshot'])} characters, changes {len(out['changes'])}: {out['changes']}")
+        assert out["wait_for"] == "found" and "Close notice" in out["changes"] and "Section 7" not in out["changes"]
+        assert len(out["changes"]) < len(first["snapshot"]) / 3
+        # "Finish" has another number in the browser now; the ref held since the first snapshot finds it.
+        out = await call("browse_act", tab_id=tab, action="click", ref=ref("Finish"), wait_for="All finished")
+        assert out["wait_for"] == "found" and out["changed"] is True
+        assert "Beta arrived" in (await call("browse_read", tab_id=tab))["markdown"]
+    finally:
+        await call("browse_close", tab_id=tab)
+        await state.client.aclose()
+
+
 # The camofox-live job checks camofox-browser's own log after these tests: no line holds this, and
 # the "tab created" line for page.html is there without its query string and fragment.
 LOG_MARKER = "bilatu-search-text-marker"

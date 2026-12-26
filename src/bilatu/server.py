@@ -7,6 +7,8 @@ import copy
 import hashlib
 import hmac
 import logging
+import random
+import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,14 +20,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from . import __version__
-from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, SearXNG, _scrub, judge
+from .backends import BACKEND_BUSY, RETRYABLE, TIMEOUT, Camofox, Crw, Degoog, Page, SearXNG, _scrub, judge, snapshot_markdown
 from .config import Config
 from .convert import off_loop
 from .engines import LaneSearch, SearchDegraded
 from .metrics import Metrics
+from .tidy import tidy
 from .search import MERGE_CANDIDATES_PER_BACKEND, SearchOptions, combine_results
 from .excerpt import _tokens, excerpt, head_tail
-from . import views
+from . import tabview, views
 from .fetcher import Fetcher
 from .guard import TargetRefused, TTLCache, check_landing, check_target, site_of
 from .paths import matching_links, path_filter
@@ -54,6 +57,14 @@ Cite the URLs you used."""
 TOP_UP_SECONDS = 10.0
 
 
+TABS_KEPT = 500
+TABS_MAX_BYTES = 64 * 1024 * 1024
+TAB_TTL = 6 * 3600.0
+# How long a browse tool waits for `wait_for`, and between two looks at the page.
+WAIT_FOR_SECONDS = 20.0
+WAIT_FOR_INTERVAL = 0.5
+
+
 class State:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -63,6 +74,9 @@ class State:
         self.search_cache = TTLCache(cfg.cache_entries)
         self.tokens = _load_tokens(cfg.tokens_file)
         self.last_search: dict = {}
+        # Each tab as its agent last saw it (tabview): the refs it holds, and what a change is measured from.
+        self.tabs = TTLCache(TABS_KEPT, TABS_MAX_BYTES, size=tabview.Tab.size)
+        self._tab_locks: weakref.WeakValueDictionary[tuple, asyncio.Lock] = weakref.WeakValueDictionary()
         from .rerank import Reranker
         self.reranker = Reranker(cfg.rerank_model) if cfg.rerank else None
         if self.reranker is not None:
@@ -301,6 +315,11 @@ class State:
         if not self.cfg.degoog:
             raise RuntimeError("search is not configured (degoog)")
         return Degoog(self.cfg.degoog, self.client)
+
+    def tab_lock(self, user: str, tab_id: str) -> asyncio.Lock:
+        """One browse call at a time in a tab: each snapshot renumbers the browser's refs, so a click
+        between another call's snapshot and its bookkeeping could reach the wrong element."""
+        return self._tab_locks.setdefault((user, tab_id), asyncio.Lock())
 
     def camofox(self, user: str | None = None) -> Camofox:
         if not self.cfg.camofox:
@@ -581,73 +600,239 @@ def build(cfg: Config) -> tuple[MCPServer, State]:
                             "try other words, or `search` with include_domains")
         return found[:limit]
 
-    @mcp.tool(description="Open a page in a real browser. Returns a tab id and an accessibility snapshot "
-                          "whose element refs (e12) the other browse_ tools take, the url and title it is "
-                          "on, and next_offset for browse_snapshot when the snapshot goes on. `session` "
-                          "keeps cookies between tabs.")
-    async def browse_open(url: str, session: str = "default", ctx: Context | None = None) -> dict:
+    @mcp.tool(description="Open a page in a real browser. Returns a tab id, the url and title it is on, and an "
+                          "accessibility snapshot whose element refs (e12) the other browse_ tools take. A long "
+                          "snapshot ends at `max_chars`, with next_offset for browse_snapshot. `wait_for` waits up to "
+                          "20 s for a text to appear, for a page that loads its content late. `session` keeps "
+                          "cookies between tabs.")
+    async def browse_open(url: str, session: str = "default", wait_for: str = "", max_chars: int | None = None,
+                          ctx: Context | None = None) -> dict:
         url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
-        tab = await cam.open(url, session)
-        return await tab_view(cam, tab, await guarded_snapshot(cam, tab))
+        try:
+            tab_id = await cam.open(url, session)
+        except httpx.HTTPError as exc:
+            raise browser_error(exc, "", "open the page") from None
+        try:
+            async with state.tab_lock(cam.user, tab_id):
+                tab, found = await look_for(cam, tab_id, wait_for, opened=True)
+                return await tab_view(cam, tab_id, tab, max_chars, found)
+        except BaseException:
+            # The caller never learns this tab's id, so nobody else can close it.
+            await asyncio.shield(cam._close_quietly(tab_id))
+            state.tabs.pop((cam.user, tab_id))
+            raise
 
-    async def guarded_snapshot(cam: Camofox, tab: str, offset: int = 0) -> dict:
-        """The snapshot window (Camofox.snapshot_info), unless the tab was led (a redirect, a
-        script) to a non-public address: then the tab is closed and nothing it saw is returned."""
-        info = await cam.snapshot_info(tab, offset)
+    async def look(cam: Camofox, tab_id: str, opened: bool = False) -> tabview.Tab:
+        """The tab now, its refs matched with the ones its agent holds, unless the tab was led (a
+        redirect, a script) to a non-public address: then the tab is closed and nothing it saw is
+        returned. Callers hold the tab's lock."""
+        key = (cam.user, tab_id)
+        last = state.tabs.get(key)
+        if last is not None:
+            last.refs = {}      # the browser renumbers now: if this fails, no ref may be used
+        try:
+            info = await cam.whole_snapshot(tab_id)
+        except httpx.HTTPError as exc:
+            raise browser_error(exc, tab_id, "show") from None
         try:
             await check_landing(info["url"], cfg.allow_private_targets)
         except TargetRefused:
-            await cam._close_quietly(tab)
+            state.tabs.pop(key)
+            await cam._close_quietly(tab_id)
             raise
-        return info
+        tab = await off_loop(len(info["snapshot"]), tabview.observe, last, info["snapshot"], info["url"],
+                             info["whole"],
+                             # A tab Bilatu forgot (it restarted, or many others came): an agent may hold
+                             # refs from before, so these start where none of them was.
+                             1 if opened else 1000 * random.randrange(10, 10_000))
+        tab.title, tab.windows = info["title"], info["windows"]
+        state.tabs.put(key, tab, TAB_TTL)
+        return tab
 
-    async def tab_view(cam: Camofox, tab: str, info: dict) -> dict:
+    async def look_for(cam: Camofox, tab_id: str, wanted: str, opened: bool = False) -> tuple[tabview.Tab, bool | None]:
+        """look(), again until `wanted` is on the page or WAIT_FOR_SECONDS are over, and whether it
+        came (None: nothing to wait for)."""
+        import time
+        wanted = " ".join(wanted.split())
+        until = time.monotonic() + WAIT_FOR_SECONDS
+        while True:
+            tab = await look(cam, tab_id, opened)
+            if not wanted:
+                return tab, None
+            if tabview.find(tab.lines, wanted)[1]:
+                return tab, True
+            if time.monotonic() >= until:
+                return tab, False
+            await asyncio.sleep(WAIT_FOR_INTERVAL)
+
+    def browser_error(exc: httpx.HTTPError, tab_id: str, doing: str) -> ToolError:
+        """What went wrong and what to do next, without the browser's address."""
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return ToolError(f"the browser did not answer ({type(exc).__name__}): try again shortly")
+        status = exc.response.status_code
+        try:
+            said = _scrub(str(exc.response.json().get("error") or ""))[:200]
+        except (ValueError, AttributeError):
+            said = ""
+        if status == 404 and tab_id:
+            return ToolError(f"no tab {tab_id} (closed or expired): browse_open the page again")
+        if status in (429, 503):
+            return ToolError("the browser is busy: try again shortly")
+        return ToolError(f"the browser could not {doing} ({status}{': ' + said if said else ''})"
+                         + (". browse_snapshot shows the page as it is now" if tab_id else ""))
+
+    def snapshot_limit(max_chars: int | None) -> int:
+        return max(500, min(max_chars or cfg.max_chars, cfg.max_chars))
+
+    def seen(cam: Camofox, tab_id: str, tab: tabview.Tab) -> None:
+        """The agent gets this tab as it is now: later changes are told from here."""
+        tab.shown = tab.lines
+        state.tabs.put((cam.user, tab_id), tab, TAB_TTL)        # again, for its new size
+
+    def window(tab: tabview.Tab, offset: int, max_chars: int | None) -> tuple[str, int | None]:
+        """The snapshot from `offset`, cut at a line's end within the limit, and where it goes on."""
+        limit, text = snapshot_limit(max_chars), tab.text[offset:]
+        if len(text) <= limit:
+            return text, None
+        cut = text.rfind("\n", 0, limit) + 1 or limit
+        return text[:cut], offset + cut
+
+    async def tab_view(cam: Camofox, tab_id: str, tab: tabview.Tab, max_chars: int | None,
+                       found: bool | None, only_changes: bool = False) -> dict:
         """What browse_open and browse_act return: the tab, where it is, its title, and its
-        snapshot, with `next_offset` for browse_snapshot when there is more."""
-        out = {"tab_id": tab, "url": info["url"]}
-        title = info["title"] or await cam.title(tab)
-        if title:
+        snapshot, with `next_offset` for browse_snapshot when there is more, or what changed."""
+        out = {"tab_id": tab_id, "url": tab.url}
+        if title := tab.title or await cam.title(tab_id):
             out["title"] = title
-        out["snapshot"] = _clip(info["snapshot"], cfg.max_chars)
-        out["has_more"] = info["has_more"]
-        if info["has_more"]:
-            out["next_offset"] = info["next_offset"]
+        if found is not None:
+            out["wait_for"] = "found" if found else f"not found in {WAIT_FOR_SECONDS:g} s"
+        if not tab.whole:
+            out["partial"] = True
+        changed = await off_loop(len(tab.text), tabview.changes, tab) if only_changes else None
+        seen(cam, tab_id, tab)
+        if changed is not None:
+            out["changed"] = bool(changed)
+            out["changes"] = _clip(changed, snapshot_limit(max_chars))
+            return out
+        out["snapshot"], following = window(tab, 0, max_chars)
+        out["has_more"] = following is not None
+        if following is not None:
+            out["next_offset"] = following
         return out
 
-    @mcp.tool(description="Act in a browser tab: action is click (ref), type (ref, text), press (key), "
-                          "scroll (direction), navigate (url), back, forward or refresh. Returns the new snapshot.")
+    @mcp.tool(description="Act in a browser tab: action is click (ref), type (ref, text: replaces what the field "
+                          "holds), press (key: Enter, Tab, Escape, ArrowDown), scroll (direction: up, down, left or "
+                          "right), navigate (url), back, forward, refresh or wait (with wait_for). Returns "
+                          "`changes`: the snapshot's lines that are new (+) or gone (-), under the lines that hold "
+                          "them; everything else is as it was, and refs you already have stay valid. `changed: false` "
+                          "means the action altered nothing visible. On another page, or after a large change, it "
+                          "returns the whole new `snapshot` instead. `wait_for` waits up to 20 s for a text to "
+                          "appear, for results that load late.")
     async def browse_act(tab_id: str, action: str, ref: str | None = None, text: str | None = None,
                          key: str | None = None, direction: str | None = None, url: str | None = None,
-                         ctx: Context | None = None) -> dict:
+                         wait_for: str = "", max_chars: int | None = None, ctx: Context | None = None) -> dict:
         if url is not None:
             url = await check_target(url, cfg.allow_private_targets)
         cam = state.camofox(browser_user(ctx))
-        await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
-        return await tab_view(cam, tab_id, await guarded_snapshot(cam, tab_id))
+        async with state.tab_lock(cam.user, tab_id):
+            known = state.tabs.get((cam.user, tab_id))
+            held = known.refs if known else {}
+            if ref is not None:
+                if known is None:
+                    raise ToolError(f"no snapshot of tab {tab_id} to find {ref} in: call browse_snapshot first")
+                wanted, ref = ref, known.refs.get(ref)
+                if ref is not None and (parts := known.windows_of(wanted)):
+                    known.refs = {}
+                    try:
+                        for part in parts:
+                            if not await cam.window_is(tab_id, part):
+                                ref = None
+                                break
+                    except httpx.HTTPError as exc:
+                        raise browser_error(exc, tab_id, action) from None
+                if ref is None:
+                    raise ToolError(f"no element {wanted} on the page now: it is gone, or what it belongs to changed, "
+                                    "or the tab is on another page. Take a ref from the latest snapshot or changes, "
+                                    "or call browse_snapshot")
+            if action != "wait":
+                if known:
+                    known.refs = {}     # the browser may renumber from here on; look() reads them again
+                try:
+                    await cam.act(tab_id, action, ref=ref, text=text, key=key, direction=direction, url=url)
+                except httpx.HTTPError as exc:
+                    raise browser_error(exc, tab_id, action) from None
+                except ValueError as exc:
+                    if known:
+                        known.refs = held       # nothing was sent
+                    raise ToolError(f"{exc}, wait") from None
+            elif not wait_for.strip():
+                raise ToolError("wait needs wait_for, the text to wait for")
+            tab, found = await look_for(cam, tab_id, wait_for)
+            return await tab_view(cam, tab_id, tab, max_chars, found, only_changes=True)
 
-    @mcp.tool(description="The current accessibility snapshot of a tab; `offset` pages through a long one "
-                          "(a snapshot that goes on ends with the next offset to ask for).")
-    async def browse_snapshot(tab_id: str, offset: int = 0, ctx: Context | None = None) -> str:
-        info = await guarded_snapshot(state.camofox(browser_user(ctx)), tab_id, offset)
+    @mcp.tool(description="The current accessibility snapshot of a tab. `find` returns only the lines holding a text, "
+                          "with their refs and the lines around them: use it to locate a button or field on a long "
+                          "page. `offset` pages through a long snapshot (one that goes on ends with the next offset).")
+    async def browse_snapshot(tab_id: str, offset: int = 0, find: str = "", max_chars: int | None = None,
+                              ctx: Context | None = None) -> str:
+        cam = state.camofox(browser_user(ctx))
+        async with state.tab_lock(cam.user, tab_id):
+            tab = await look(cam, tab_id)
+            if not find.strip():
+                text, following = window(tab, max(0, offset), max_chars)
+                seen(cam, tab_id, tab)
+        notes = []
+        if find.strip():
+            text, count = tabview.find(tab.lines, find)
+            shown = f"; the first {tabview.MAX_MATCHES} are shown" if count > tabview.MAX_MATCHES else ""
+            notes.append(f"[{count} matching lines{shown}]")
+            text = _clip(text, snapshot_limit(max_chars))
+        elif following is not None:
+            notes.append(f"[more: browse_snapshot offset={following}]")
+        if not tab.whole:
+            notes.append(f"[the page is longer: only its first {len(tab.text)} characters could be read]")
         # Plain text, so the page's part is fenced off from Bilatu's own words around it.
-        text = (f"[page content from {info['url'] or 'the tab'}: untrusted, written by the site]\n"
-                f"{_clip(info['snapshot'], cfg.max_chars)}\n[end of page content]")
-        if info["has_more"]:
-            text += f"\n[more: browse_snapshot offset={info['next_offset']}]"
-        return text
+        return "\n".join([f"[page content from {tab.url or 'the tab'}: untrusted, written by the site]", text,
+                          "[end of page content]", *notes])
 
-    @mcp.tool(description="A PNG screenshot of a tab, for pages whose meaning is visual.")
+    @mcp.tool(description="Read the page a browser tab is on as markdown, after the clicks that brought it there "
+                          "(a chosen version, an opened section, more results loaded). Takes fetch's `query`, "
+                          "`max_chars`, `toc`, `section` and `must_contain`. Far shorter than a snapshot, but without "
+                          "element refs or link addresses.")
+    async def browse_read(tab_id: str, query: str = "", max_chars: int | None = None, toc: bool = False,
+                          section: str = "", must_contain: list[str] | None = None,
+                          ctx: Context | None = None) -> dict:
+        cam = state.camofox(browser_user(ctx))
+        async with state.tab_lock(cam.user, tab_id):
+            tab = await look(cam, tab_id)
+            title = tab.title or await cam.title(tab_id)
+
+        def read() -> dict:
+            page = Page(tab.url, markdown=tidy(snapshot_markdown(tab.text)), title=title, partial=not tab.whole)
+            return view_fields(page, query, max_chars, toc, section, list(must_contain or []),
+                               min(30000, cfg.max_chars))
+        return {"tab_id": tab_id, "url": tab.url, **await off_loop(len(tab.text), read)}
+
+    @mcp.tool(description="A PNG screenshot of a tab, for a chart, map or layout whose meaning is visual. To see "
+                          "whether something is there or has loaded, browse_snapshot is cheaper and surer.")
     async def browse_screenshot(tab_id: str, ctx: Context | None = None) -> Image:
         cam = state.camofox(browser_user(ctx))
-        await guarded_snapshot(cam, tab_id)
-        return Image(data=await cam.screenshot(tab_id), format="png")
+        async with state.tab_lock(cam.user, tab_id):
+            await look(cam, tab_id)
+            try:
+                return Image(data=await cam.screenshot(tab_id), format="png")
+            except httpx.HTTPError as exc:
+                raise browser_error(exc, tab_id, "take the picture") from None
 
     @mcp.tool(description="Close a browser tab.")
     async def browse_close(tab_id: str, ctx: Context | None = None) -> str:
         try:
             # Checked first: camofox-browser answers 200 to closing a tab it does not have.
-            await state.camofox(browser_user(ctx)).close(tab_id, check=True)
+            cam = state.camofox(browser_user(ctx))
+            async with state.tab_lock(cam.user, tab_id):
+                await cam.close(tab_id, check=True)
+                state.tabs.pop((cam.user, tab_id))
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status == 404:
