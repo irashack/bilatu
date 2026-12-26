@@ -197,3 +197,16 @@ def test_tracking_keeps_the_baseline_when_answers_fail(tmp_path, monkeypatch):
         restored = c.post("/v2/scrape", json=body, headers=auth)
         assert restored.status_code == 200, restored.text
         assert restored.json()["data"]["changeTracking"]["changeStatus"] == "same"
+
+
+@pytest.mark.parametrize("removed", [1, 2])
+def test_restored_page_diff_remembers_truncation(removed):
+    snaps = Snapshots(None, 5)
+    opts = {"modes": ["git-diff"]}
+    url = "https://shop.example/item"
+    snaps.track("t", url, "price: $12", 200, opts)
+    for _ in range(removed):
+        snaps.track("t", url, "", 410, opts)
+    restored = snaps.track("t", url, "price", 200, opts)
+    assert restored["changeStatus"] == "changed" and restored["diff"]["text"] == ""
+    assert restored["diffIncomplete"] is True
