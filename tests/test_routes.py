@@ -125,7 +125,7 @@ async def test_youtube_route_through_the_lanes():
 
 
 @pytest.mark.parametrize("empty", [False, True])
-async def test_youtube_retries_failed_captions_but_caches_empty_tracks(empty):
+async def test_youtube_retries_failed_and_empty_captions(empty):
     url = "https://youtu.be/dQw4w9WgXcQ"
     track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
     pages = {youtube.watch_url("dQw4w9WgXcQ"): WATCH, track: ""}
@@ -141,9 +141,9 @@ async def test_youtube_retries_failed_captions_but_caches_empty_tracks(empty):
         first = await fetcher.fetch(url)
         pages[track] = JSON3
         second = await fetcher.fetch(url)
-    assert first.partial and first.interrupted == (not empty)
-    assert second.partial == empty and not second.interrupted
-    assert len(calls) == (2 if empty else 4)
+    assert first.partial and first.interrupted
+    assert not second.partial and not second.interrupted
+    assert [host for host, _ in calls] == ["pia-crw", "pia-crw", "nord-crw", "pia-crw", "pia-crw"]
 
 
 @pytest.mark.parametrize("reply", ["", None])
@@ -457,3 +457,56 @@ async def test_mcp_section_with_query(monkeypatch):
     assert "The quartz answer." in out["markdown"] and "Para 29" in out["markdown"]
     assert "Para 3 " not in out["markdown"]
     assert out["section"]["heading"] == "Big"
+
+
+# Trimmed from fresh fetch results. Keep just the shell text and the browser
+# exception, without any signed track addresses or session data.
+YOUTUBE_FAILURES = json.loads((FIXTURES / "youtube-failures.json").read_text())
+
+
+@pytest.mark.parametrize("first", [YOUTUBE_FAILURES["shell"], WATCH])
+async def test_youtube_switches_exits_and_keeps_the_track_on_its_exit(first):
+    watch = youtube.watch_url("dQw4w9WgXcQ")
+    track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_by_url({watch: first, track: "<html><p>Try later</p></html>"}),
+              ("nord-crw", "/v1/scrape"): crw_by_url({watch: WATCH, track: JSON3})}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch(watch)
+    assert page.ok and not page.partial and page.via == "nord/crw/http"
+    assert [host for host, _ in calls][-2:] == ["nord-crw", "nord-crw"]
+
+
+@pytest.mark.parametrize("shell", [False, True])
+async def test_youtube_panel_after_player_failure(shell):
+    watch = youtube.watch_url("dQw4w9WgXcQ")
+    calls = []
+    def evaluate(req):
+        expr = json.loads(req.content)["expression"]
+        if "youtubei/v1/player" in expr:
+            result = {"error": YOUTUBE_FAILURES["player_error"]}
+        else:
+            assert "Show transcript" in expr
+            result = {"cues": [["0:01", "First"], ["1:02:03", "Last"]], "name": "English (auto-generated)",
+                      "details": PLAYER["videoDetails"]}
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    routes = {("pia-crw", "/v1/scrape"): crw_by_url({watch: YOUTUBE_FAILURES["shell"] if shell else WATCH}),
+              ("camofox", "/tabs"): lambda r: httpx.Response(200, json={"tabId": "t1"}),
+              ("camofox", "/tabs/t1/wait"): lambda r: httpx.Response(200, json={}),
+              ("camofox", "/tabs/t1/evaluate"): evaluate,
+              ("camofox", "/tabs/t1"): lambda r: httpx.Response(200, json={})}
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        page = await Fetcher(cfg(), c).fetch(watch)
+    assert not page.partial and "automatic" in page.note
+    assert "[1:02:03] Last" in page.markdown and page.title == PLAYER["videoDetails"]["title"]
+    assert ("camofox", "/tabs/t1") in calls
+
+
+def test_youtube_invalid_responses():
+    for stamp in ("NaN", {}, "oops", None):
+        assert not youtube.segments(json.dumps({"events": [{"tStartMs": stamp, "segs": [{"utf8": "x"}]}]}))
+    assert not youtube.segments("<html><p>Consent required</p></html>")
+    assert not youtube.panel_result({"cues": [["0:01", "x"]], "details": {"videoId": "other"}}, "dQw4w9WgXcQ")[1]
+    assert youtube.uncaptioned(dict(PLAYER, captions={"playerCaptionsTracklistRenderer": {"captionTracks": []}}))
+    assert not youtube.uncaptioned(dict(PLAYER, captions={}, playabilityStatus={"status": "LOGIN_REQUIRED"}))
