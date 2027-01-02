@@ -75,9 +75,10 @@ guard overlay](deploy/guard/README.md) filters destinations at both exits.
   Discourse's, the page itself is fetched as usual. A YouTube video (watch, youtu.be, shorts,
   live, embed) comes back with its channel, length, full description and transcript, with a
   timestamp every 30 seconds or so: the caption track the watch page lists (English written by
-  people first, then English auto-captions, then any), fetched through the lanes, or through
-  YouTube's player API inside camofox-browser when YouTube sends that track empty. A Reddit
-  thread is read in camofox-browser (Reddit refuses its JSON from VPN exits) and returned as a
+  people first, then English auto-captions, then any). Each lane reads its own watch page and
+  caption track. If those reads fail, camofox-browser tries the player API and then the
+  watch page’s Show transcript panel. A failed transcript read is retried on the next fetch.
+  A Reddit thread is read in camofox-browser (Reddit refuses its JSON from VPN exits) and returned as a
   comment tree with each comment's author, age and points where shown, after opening a few of
   the largest "more replies" buttons, with a "served N of M" line. A Stack Exchange question
   (Stack Overflow, Super User, Server Fault, Ask Ubuntu, `*.stackexchange.com`) comes from the
@@ -519,6 +520,13 @@ trawl in particular, can pass browser challenges; whether you enable them is you
 so is the responsibility for how you use them. The lane search reads DuckDuckGo's and Yahoo's
 public results pages only when the metasearch backends find nothing, paced like any other site;
 `lane_search = []` turns it off if their terms don't suit your use.
+
+## Checking YouTube transcripts
+
+Set `BILATU_LIVE_URL` to the running server’s base URL and supply its bearer token through
+`BILATU_LIVE_TOKEN` if required. Run `python -m pytest -q tests/test_youtube_live.py` with the
+test dependencies installed. It requests two fresh videos and checks for timestamped text.
+To check other videos, set `BILATU_LIVE_VIDEOS` to space-separated video IDs.
 
 ## How it's made
 

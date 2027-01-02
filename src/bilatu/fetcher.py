@@ -55,6 +55,8 @@ def ordinary(page: Page, raw: bool) -> Page:
                else "some or all of the thread's comments" if any(map(reddit.thread_url, urls)) else "")
     if missing and not raw:
         page.partial = True
+        if any(map(youtube.video_id, urls)):
+            page.interrupted = True
         page.note = "; ".join(filter(None, (page.note, f"{OWN_TEXT}: {missing} could not be read")))
     return page
 
@@ -473,9 +475,9 @@ class Fetcher:
 
     async def _lane_raw(self, url: str, site: str, deadline: float, tried: list[str], label: str,
                         lanes: int = 9, *, continuation: bool = False,
-                        accept_empty: bool = False) -> tuple[Page, Lane] | None:
+                        only: Lane | None = None) -> tuple[Page, Lane] | None:
         """`url` as sent, through the first `lanes` crws that answer it (remembered lane first)."""
-        for i, lane in enumerate(self._ordered_lanes(site, "crw")[:lanes]):
+        for i, lane in enumerate([only] if only else self._ordered_lanes(site, "crw")[:lanes]):
             left = deadline - time.monotonic()
             if left <= 1:
                 tried.append(f"{label}: out of time")
@@ -489,10 +491,6 @@ class Fetcher:
             if page.ok:
                 return page, lane
             tried.append(f"{lane.name}/crw ({label}): {page.error or 'empty page'}"[:160])
-            # The general page judge rejects empty bodies. A successful empty caption
-            # response is still an answer, unlike a backend failure or a timeout.
-            if accept_empty and 200 <= page.status < 300 and page.blocked and not (page.raw or page.markdown):
-                return page, lane
         return None
 
     async def _stackexchange(self, url: str, site: str, deadline: float, tried: list[str]):
@@ -528,48 +526,70 @@ class Fetcher:
         vid = youtube.video_id(url)
         if not vid:
             return None
-        got = await self._lane_raw(youtube.watch_url(vid), site, deadline, tried, "YouTube watch page")
-        player = youtube.player_response(got[0].raw) if got else {}
-        if not got or not player.get("videoDetails"):
-            tried.append("YouTube: no player response, reading the page")
-            return None
-        page, lane = got
-        found = youtube.tracks(player)
-        track = youtube.pick(found)
-        segs: list[tuple[float, str]] = []
-        why = "the video has no captions" if not found else ""
-        interrupted = False
-        how = "lanes"
-        if track and (turl := youtube.track_url(track["url"])):
-            cap = await self._lane_raw(turl, site, deadline, tried, "YouTube captions", lanes=1,
-                                       continuation=True, accept_empty=True)
-            interrupted = cap is None
-            segs = youtube.segments(cap[0].raw or cap[0].markdown) if cap else []
-            if not segs:
-                why = "the caption request failed" if interrupted else "YouTube sent the caption track empty"
-        if track and not segs and self.cfg.camofox and deadline - time.monotonic() > 10:
+        player, lane, via = {}, None, "camofox"
+        track, segs = None, []
+        why = "the caption request failed"
+        no_captions = False
+        exits = self._ordered_lanes(site, "crw")
+        for candidate in exits:
+            # A track can be tied to the exit that got the watch page. Get a new
+            # pair on each exit, leaving time for the browser on slow reads.
+            limit = min(deadline, time.monotonic() + 12)
+            got = await self._lane_raw(youtube.watch_url(vid), site, limit, tried,
+                                       "YouTube watch page", only=candidate)
+            if not got:
+                continue
+            current = youtube.player_response(got[0].raw)
+            details = current.get("videoDetails")
+            if not isinstance(details, dict) or details.get("videoId") != vid:
+                tried.append(f"{candidate.name}/crw: missing YouTube player")
+                continue
+            selected = youtube.pick(youtube.tracks(current))
+            if not player or selected:
+                player, lane, via = current, candidate, got[0].via
+            if not selected:
+                if not track and youtube.uncaptioned(current):
+                    no_captions = True
+                    why = "the video has no captions"
+                    break
+                continue
+            track = selected
+            if not (turl := youtube.track_url(track["url"])):
+                continue
+            cap = await self._lane_raw(turl, site, limit, tried, "YouTube captions",
+                                       only=candidate, continuation=True)
+            if cap:
+                segs = youtube.segments(cap[0].raw or cap[0].markdown)
+                if segs:
+                    break
+                tried.append(f"{candidate.name}/crw: unreadable YouTube captions")
+
+        browser = False
+        if not segs and not no_captions and self.cfg.camofox and deadline - time.monotonic() > 10:
             try:
-                b_track, b_segs, b_why = await self._youtube_browser_attempt(vid, deadline)
+                b_track, segs, why = await self._youtube_browser_attempt(vid, deadline)
+                if segs:
+                    if not b_track["name"] and track and len(youtube.tracks(player)) == 1:
+                        b_track.update(name=track["name"], lang=track["lang"], asr=track["asr"])
+                    browser, track = True, b_track
+                    if not player:
+                        player = {"videoDetails": track.get("details", {})}
             except asyncio.TimeoutError:
-                b_track, b_segs, b_why = None, [], "the browser ran out of time"
+                why = "the browser ran out of time"
             except TargetRefused:
                 raise
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-                b_track, b_segs, b_why = None, [], _scrub(f"the browser failed ({type(exc).__name__})")
-            tried.append(f"camofox/youtube: {'ok' if b_segs else b_why}"[:160])
-            if b_track:
-                interrupted = False
-            if b_segs:
-                track, segs, how = b_track, b_segs, "browser"
-            else:
-                why = f"{why}; {b_why}" if why else b_why
-        tried.append(f"{lane.name}/crw: ok (YouTube player response{', transcript' if segs else ''})")
-        title = str((player.get("videoDetails") or {}).get("title") or "")
-        note = ("description and transcript" + (" (captions read in the browser)" if how == "browser" else "")
+                why = f"the browser failed ({type(exc).__name__})"
+            tried.append(f"camofox/youtube: {'ok' if segs else why}"[:160])
+        if not player:
+            tried.append("YouTube: no player response, reading the page")
+            return None
+        title = str(player["videoDetails"].get("title") or "")
+        note = ("description and transcript" + (" (captions read in the browser)" if browser else "")
                 + ("; the captions are automatic, so names and numbers may be wrong" if track and track["asr"] else "")
                 if segs else f"description only: {why}")
-        return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=page.via,
-                    title=title, note=note, partial=not segs, interrupted=interrupted), lane
+        return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=via,
+                    title=title, note=note, partial=not segs, interrupted=not segs and not no_captions), lane
 
     async def _youtube_browser_attempt(self, vid: str, deadline: float):
         result = None
@@ -589,21 +609,21 @@ class Fetcher:
         try:
             tab = await cam.open(youtube.watch_url(vid), "youtube")
             try:
-                res = await cam.evaluate(tab, youtube.browser_tracks_js(vid), 20000)
-                if not isinstance(res, dict) or res.get("error"):
-                    why = str(res.get("error") if isinstance(res, dict) else "no answer")[:120]
-                    return None, [], f"YouTube's player API failed in the browser ({why})"
-                found = youtube.browser_tracks(res.get("tracks"))
-                track = youtube.pick(found)
-                if not track or not youtube.track_url(track["url"]):
-                    status = str(res.get("status") or res.get("http") or "")[:40]
-                    return None, [], f"YouTube's player API listed no captions ({status})"
-                body = await cam.evaluate(tab, youtube.browser_track_js(track["url"]), 20000)
-                if (not isinstance(body, dict) or body.get("http") not in range(200, 300)
-                        or not isinstance(body.get("body"), str)):
-                    return None, [], "the browser caption request failed"
-                segs = youtube.segments(body["body"])
-                return track, segs, "" if segs else "YouTube sent the caption track empty in the browser too"
+                try:
+                    res = await cam.evaluate(tab, youtube.browser_tracks_js(vid), 12000)
+                    if isinstance(res, dict):
+                        track = youtube.pick(youtube.browser_tracks(res.get("tracks")))
+                        if track and youtube.track_url(track["url"]):
+                            body = await cam.evaluate(tab, youtube.browser_track_js(track["url"]), 12000)
+                            if isinstance(body, dict) and body.get("http") == 200 and isinstance(body.get("body"), str):
+                                segs = youtube.segments(body["body"])
+                                if segs:
+                                    track["details"] = youtube.details(res, vid)
+                                    return track, segs, ""
+                except (httpx.HTTPError, RuntimeError, ValueError):
+                    pass  # The transcript panel can still work without the player API.
+                panel = await cam.evaluate(tab, youtube.panel_js(vid), 15000)
+                return youtube.panel_result(panel, vid)
             finally:
                 await asyncio.shield(cam._close_quietly(tab))
         finally:

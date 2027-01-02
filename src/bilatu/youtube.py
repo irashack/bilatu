@@ -4,9 +4,8 @@ A plain fetch of a watch page reads the meta description only (174 characters fo
 video). The page's HTML carries the player response (ytInitialPlayerResponse): the
 full description and the caption tracks, each with a timedtext URL. Bilatu fetches the watch page
 through the lanes, then the chosen track. When YouTube answers that track empty (its web tracks
-can ask for a proof-of-origin token), the video is opened in camofox-browser and the track list
-is asked of YouTube's player API with the Android client, whose tracks don't, from inside the
-page.
+can ask for a proof-of-origin token), try the next lane. In camofox-browser, ask the player
+API as an Android client, then try the watch page's own transcript panel.
 
 The idea of a transcript view for YouTube comes from donsetch (github.com/dondai44423/donsetch,
 AGPL-3.0-only); this is our own code, no donsetch code is used.
@@ -15,6 +14,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -67,13 +67,27 @@ def _text(node) -> str:
         return ""
     if isinstance(node.get("simpleText"), str):
         return node["simpleText"]
-    return "".join(str(r.get("text", "")) for r in node.get("runs", []) if isinstance(r, dict))
+    runs = node.get("runs")
+    return "".join(str(r.get("text", "")) for r in runs if isinstance(r, dict)) if isinstance(runs, list) else ""
+
+
+def _track_list(player: dict):
+    captions = player.get("captions")
+    renderer = captions.get("playerCaptionsTracklistRenderer") if isinstance(captions, dict) else None
+    return renderer.get("captionTracks") if isinstance(renderer, dict) else None
+
+
+def uncaptioned(player: dict) -> bool:
+    status = player.get("playabilityStatus")
+    return (isinstance(status, dict) and status.get("status") == "OK"
+            and (player.get("captions") in (None, {}) or _track_list(player) == []))
 
 
 def tracks(player: dict) -> list[dict]:
     """Caption tracks: {url, lang, name, asr}."""
-    found = (((player.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {})
-             .get("captionTracks") or [])
+    found = _track_list(player)
+    if not isinstance(found, list):
+        return []
     out = []
     for t in found:
         if not isinstance(t, dict) or not isinstance(t.get("baseUrl"), str):
@@ -108,7 +122,10 @@ def pick(found: list[dict], lang: str = "en") -> dict | None:
 def track_url(url: str) -> str:
     """The track's URL asking for json3 (any fmt it named is replaced), or "" when it isn't
     YouTube's own timedtext endpoint."""
-    parts = urlsplit(url if not url.startswith("/") else "https://www.youtube.com" + url)
+    try:
+        parts = urlsplit(url if not url.startswith("/") else "https://www.youtube.com" + url)
+    except ValueError:
+        return ""
     if (parts.hostname or "").lower() not in ("www.youtube.com", "youtube.com") or parts.path != "/api/timedtext":
         return ""
     query = re.sub(r"(?:^|&)fmt=[^&]*", "", parts.query).lstrip("&")
@@ -124,17 +141,34 @@ def segments(body: str) -> list[tuple[float, str]]:
             data = json.loads(body)
         except ValueError:
             return []
-        for ev in data.get("events") or []:
+        if not isinstance(data.get("events"), list):
+            return []
+        for ev in data["events"]:
             if not isinstance(ev, dict) or not isinstance(ev.get("segs"), list):
                 continue
             words = "".join(str(s.get("utf8", "")) for s in ev["segs"] if isinstance(s, dict))
             words = " ".join(words.split())
             if words:
-                out.append((float(ev.get("tStartMs") or 0) / 1000, words))
+                try:
+                    start = float(ev.get("tStartMs", 0)) / 1000
+                except (TypeError, ValueError, OverflowError):
+                    return []
+                if not math.isfinite(start) or start < 0:
+                    return []
+                out.append((start, words))
         return out
+    if not re.match(r"(?:<\?xml[^>]*>\s*)?<(?:transcript|timedtext)\b", body):
+        return []
     for tag, attrs, inner in elements(body, "text", "p"):
         start = re.search(r'\b(?:start|t)="([\d.]+)"', attrs)
-        seconds = float(start.group(1)) if start else 0.0
+        if not start:
+            continue
+        try:
+            seconds = float(start.group(1))
+        except ValueError:
+            return []
+        if not math.isfinite(seconds):
+            return []
         if tag == "p":
             seconds /= 1000
         words = " ".join(html.unescape(TAG.sub("", inner)).split())
@@ -197,15 +231,21 @@ def markdown(player: dict, track: dict | None, segs: list[tuple[float, str]], wh
 # Python (an 11-character id and a JSON object).
 BROWSER_TRACKS = r"""(async () => {
   try {
+    if (location.origin !== 'https://www.youtube.com') return {};
     const page = document.documentElement.innerHTML;
     const key = (page.match(/"INNERTUBE_API_KEY":"([A-Za-z0-9_-]{20,60})"/) || [])[1] || '';
     const r = await fetch('/youtubei/v1/player?prettyPrint=false' + (key ? '&key=' + key : ''), {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
+      method: 'POST', credentials: 'omit', signal: AbortSignal.timeout(8000), headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({context: {client: CLIENT}, videoId: VIDEO})});
+    if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return {http: r.status};
     const j = await r.json();
+    const d = j.videoDetails;
+    if (d && d.videoId !== VIDEO) return {};
     const list = (((j || {}).captions || {}).playerCaptionsTracklistRenderer || {}).captionTracks || [];
     const name = n => !n ? '' : (n.simpleText || (n.runs || []).map(x => x.text).join(''));
-    return {http: r.status, status: String(((j || {}).playabilityStatus || {}).status || ''),
+    return {details: d && {videoId:d.videoId, title:d.title, author:d.author,
+                            shortDescription:d.shortDescription, lengthSeconds:d.lengthSeconds},
+            http: r.status, status: String(((j || {}).playabilityStatus || {}).status || ''),
             tracks: list.map(t => ({baseUrl: String(t.baseUrl || ''), languageCode: String(t.languageCode || ''),
                                     kind: String(t.kind || ''), name: name(t.name)}))};
   } catch (e) { return {error: String(e && e.message || e).slice(0, 160)}; }
@@ -214,7 +254,7 @@ BROWSER_TRACKS = r"""(async () => {
 # In the watch page: the track at URL (same origin), cut under camofox's 1 MiB result cap.
 BROWSER_TRACK = r"""(async () => {
   try {
-    const r = await fetch(URL);
+    const r = await fetch(URL, {credentials: 'omit', signal: AbortSignal.timeout(8000)});
     const t = await r.text();
     return {http: r.status, body: t.slice(0, 900000)};
   } catch (e) { return {error: String(e && e.message || e).slice(0, 160)}; }
@@ -231,3 +271,76 @@ def browser_track_js(url: str) -> str:
     if not track_url(url):
         raise ValueError("not a timedtext URL")
     return BROWSER_TRACK.replace("URL", json.dumps(track_url(url)))
+
+
+# Let YouTube populate its own transcript panel. Only click the description
+# controls on the requested watch page. Read both generations of segment UI.
+PANEL = r"""(async () => {
+  const onVideo = () => location.origin === 'https://www.youtube.com' && location.pathname === '/watch'
+      && new URL(location.href).searchParams.get('v') === VIDEO;
+  if (!onVideo()) return {};
+  const sleep = () => new Promise(resolve => setTimeout(resolve, 250));
+  const query = selector => document.querySelector(selector);
+  query('ytd-watch-metadata #description-inline-expander #expand')?.click();
+  let clicked = false, previous = 0;
+  for (let i = 0; i < 40; ++i) {
+    if (!onVideo()) return {};
+    const rows = document.querySelectorAll('ytd-transcript-segment-renderer, transcript-segment-view-model');
+    if (rows.length && previous === rows.length) {
+      const cues = Array.from(rows, row => [
+        row.querySelector('.segment-timestamp, .ytwTranscriptSegmentViewModelTimestamp')?.textContent.trim(),
+        row.querySelector('.segment-text, span[role="text"]')?.textContent.trim()
+      ]);
+      const details = query('#movie_player')?.getPlayerResponse?.()?.videoDetails
+        || {videoId: VIDEO, title: query('ytd-watch-metadata h1')?.textContent,
+            shortDescription: query('#description-inline-expander')?.textContent};
+      const name = query('ytd-transcript-renderer #footer button, ytd-transcript-renderer #menu button')?.textContent;
+      return {cues, name: name?.trim(), details: details && {videoId: details.videoId,
+        title: details.title, author: details.author, shortDescription: details.shortDescription,
+        lengthSeconds: details.lengthSeconds}};
+    }
+    previous = rows.length;
+    if (!clicked && !rows.length) {
+      const button = query('ytd-video-description-transcript-section-renderer button, '
+                           + 'ytd-watch-metadata button[aria-label="Show transcript"]');
+      if (button) { button.click(); clicked = true; }
+    }
+    await sleep();
+  }
+  return {};
+})()"""
+
+
+def panel_js(vid: str) -> str:
+    if not VIDEO_ID.fullmatch(vid):
+        raise ValueError("not a video id")
+    return PANEL.replace("VIDEO", json.dumps(vid))
+
+
+def details(result: dict, vid: str) -> dict:
+    data = result.get("details")
+    return data if isinstance(data, dict) and data.get("videoId") == vid else {}
+
+
+def panel_result(result, vid: str):
+    failure = None, [], "the browser could not read the caption track or transcript panel"
+    if not isinstance(result, dict) or not isinstance(result.get("cues"), list):
+        return failure
+    out = []
+    if result.get("details") and not details(result, vid):
+        return failure
+    for row in result["cues"]:
+        if not isinstance(row, list) or len(row) != 2 or not all(isinstance(s, str) for s in row):
+            return failure
+        stamp, words = row
+        if not re.fullmatch(r"[0-9]{1,4}(?::[0-5][0-9]){1,2}", stamp):
+            return failure
+        seconds = 0
+        for part in stamp.split(":"):
+            seconds = seconds * 60 + int(part)
+        if words.strip():
+            out.append((seconds, " ".join(words.split())))
+    if not out:
+        return failure
+    name = str(result.get("name") or "")[:80]
+    return {"name": name, "lang": "YouTube", "asr": "auto-generated" in name.lower(), "details": details(result, vid)}, out, ""
