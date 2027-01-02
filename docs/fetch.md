@@ -66,3 +66,12 @@ the caller's remaining budget.
 Set `adaptive_lanes = false` to compare against the configured order and site memory alone.
 Compare success rate, p95 latency, and backend attempts per caller alongside cache and shared
 request rates.
+
+### YouTube captions
+
+`bilatu_youtube_captions_total` counts attempts by lane, tool and outcome. A direct
+read uses the configured lane name and `crw`. The browser has its own network path
+and reports `camofox` and `browser`. Only `ok` means timestamped text was read.
+`no_player` means the lane did not return the requested player. `no_captions` means
+a playable video listed no tracks. Other misses count as `failed`. Each fresh
+browser session counts separately.
