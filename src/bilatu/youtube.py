@@ -146,11 +146,12 @@ def segments(body: str) -> list[tuple[float, str]]:
         for ev in data["events"]:
             if not isinstance(ev, dict) or not isinstance(ev.get("segs"), list):
                 continue
-            words = "".join(str(s.get("utf8", "")) for s in ev["segs"] if isinstance(s, dict))
+            words = "".join(s["utf8"] for s in ev["segs"]
+                            if isinstance(s, dict) and isinstance(s.get("utf8"), str))
             words = " ".join(words.split())
             if words:
                 try:
-                    start = float(ev.get("tStartMs", 0)) / 1000
+                    start = float(ev.get("tStartMs")) / 1000
                 except (TypeError, ValueError, OverflowError):
                     return []
                 if not math.isfinite(start) or start < 0:
@@ -291,11 +292,14 @@ PANEL = r"""(async () => {
         row.querySelector('.segment-timestamp, .ytwTranscriptSegmentViewModelTimestamp')?.textContent.trim(),
         row.querySelector('.segment-text, span[role="text"]')?.textContent.trim()
       ]);
-      const details = query('#movie_player')?.getPlayerResponse?.()?.videoDetails
+      const player = query('#movie_player')?.getPlayerResponse?.();
+      const tracks = player?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      const automatic = !!tracks?.length && tracks.every(t => t.kind === 'asr');
+      const details = player?.videoDetails
         || {videoId: VIDEO, title: query('ytd-watch-metadata h1')?.textContent,
             shortDescription: query('#description-inline-expander')?.textContent};
       const name = query('ytd-transcript-renderer #footer button, ytd-transcript-renderer #menu button')?.textContent;
-      return {cues, name: name?.trim(), details: details && {videoId: details.videoId,
+      return {cues, automatic, name: name?.trim(), details: details && {videoId: details.videoId,
         title: details.title, author: details.author, shortDescription: details.shortDescription,
         lengthSeconds: details.lengthSeconds}};
     }
@@ -343,4 +347,5 @@ def panel_result(result, vid: str):
     if not out:
         return failure
     name = str(result.get("name") or "")[:80]
-    return {"name": name, "lang": "YouTube", "asr": "auto-generated" in name.lower(), "details": details(result, vid)}, out, ""
+    automatic = result.get("automatic") is True or "auto-generated" in name.lower()
+    return {"name": name, "lang": "YouTube", "asr": automatic, "details": details(result, vid)}, out, ""

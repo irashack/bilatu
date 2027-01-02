@@ -8,6 +8,7 @@ import time
 FETCH_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 40, 60, 90, 150)
 
 HELP = {
+    "bilatu_youtube_captions_total": ("counter", "YouTube caption attempts by lane, tool and outcome."),
     "bilatu_research_duration_seconds": ("histogram", "Research duration by phase: search, read or total."),
     "bilatu_research_requests_total": ("counter", "Research results by outcome: complete, partial, empty or error."),
     "bilatu_research_reads_total": ("counter", "Research page reads started by kind: primary, replacement or hedge."),

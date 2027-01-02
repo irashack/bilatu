@@ -76,8 +76,10 @@ guard overlay](deploy/guard/README.md) filters destinations at both exits.
   live, embed) comes back with its channel, length, full description and transcript, with a
   timestamp every 30 seconds or so: the caption track the watch page lists (English written by
   people first, then English auto-captions, then any). Each lane reads its own watch page and
-  caption track. If those reads fail, camofox-browser tries the player API and then the
-  watch page’s Show transcript panel. A failed transcript read is retried on the next fetch.
+  caption track. The browser tries the player API and then the Show transcript panel.
+  Bilatu remembers which route delivered timestamped text across videos. If it fails,
+  Bilatu tries the other exits and can retry the browser in a fresh session.
+  For browser transcripts, `via` is `camofox/youtube` regardless of the description’s source. A failed transcript read is retried on the next fetch.
   A Reddit thread is read in camofox-browser (Reddit refuses its JSON from VPN exits) and returned as a
   comment tree with each comment's author, age and points where shown, after opening a few of
   the largest "more replies" buttons, with a "served N of M" line. A Stack Exchange question

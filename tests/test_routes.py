@@ -510,3 +510,84 @@ def test_youtube_invalid_responses():
     assert not youtube.panel_result({"cues": [["0:01", "x"]], "details": {"videoId": "other"}}, "dQw4w9WgXcQ")[1]
     assert youtube.uncaptioned(dict(PLAYER, captions={"playerCaptionsTracklistRenderer": {"captionTracks": []}}))
     assert not youtube.uncaptioned(dict(PLAYER, captions={}, playabilityStatus={"status": "LOGIN_REQUIRED"}))
+
+
+async def test_caption_preference_survives_restart_and_switches_after_browser_failure(tmp_path, monkeypatch):
+    watch = youtube.watch_url("dQw4w9WgXcQ")
+    track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
+    calls = []
+    pages = {watch: WATCH, track: ""}
+    config = cfg(state_file=str(tmp_path / "state"))
+    routes = {("pia-crw", "/v1/scrape"): crw_by_url(pages),
+              ("nord-crw", "/v1/scrape"): crw_by_url({watch: WATCH, track: JSON3})}
+
+    async def browser(vid):
+        calls.append(("browser", ""))
+        if len(calls) == 1:
+            return None, [], "panel failed"
+        return youtube.pick(youtube.tracks(PLAYER)), [(1, "hello")], ""
+
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(config, c)
+        monkeypatch.setattr(f, "_youtube_browser", browser)
+        assert (await f.fetch(watch)).via == "camofox/youtube"
+        assert "youtube.com" not in f.memory
+        calls.clear()
+        f = Fetcher(config, c)
+        monkeypatch.setattr(f, "_youtube_browser", browser)
+        assert (await f.fetch(watch)).via == "nord/crw/http"
+        assert calls[0][0] == "browser"
+        assert f.metrics.get("bilatu_youtube_captions_total", lane="nord", tool="crw", outcome="ok") == 1
+        calls.clear()
+        assert (await f.fetch(watch, fresh=True)).via == "nord/crw/http"
+        assert [h for h, _ in calls] == ["nord-crw", "nord-crw"]
+
+
+async def test_caption_retry_after_empty_player_and_failed_browser(monkeypatch):
+    watch = youtube.watch_url("dQw4w9WgXcQ")
+    track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
+    empty = WATCH.replace(json.dumps(PLAYER), json.dumps(dict(PLAYER, captions={})))
+    calls = []
+    routes = {("pia-crw", "/v1/scrape"): crw_by_url({watch: empty}),
+              ("nord-crw", "/v1/scrape"): crw_by_url({watch: WATCH, track: JSON3})}
+
+    async def browser(vid):
+        raise RuntimeError("unavailable")
+
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(), c)
+        f.step_memory["youtube:captions"] = "browser"
+        monkeypatch.setattr(f, "_youtube_browser", browser)
+        page = await f.fetch(watch)
+        assert not page.partial and page.via == "nord/crw/http"
+        assert f.metrics.get("bilatu_youtube_captions_total", lane="pia", tool="crw", outcome="no_captions") == 1
+
+
+def test_invalid_events_are_not_caption_successes():
+    assert not youtube.segments('{"events":[{"segs":[{"utf8":"no timestamp"}]}]}')
+    assert not youtube.segments('{"events":[{"tStartMs":0,"segs":[{"utf8":null}]}]}')
+    panel = {"automatic": True, "cues": [["0:01", "Hello"]]}
+    assert youtube.panel_result(panel, "dQw4w9WgXcQ")[0]["asr"]
+
+
+async def test_retry_browser_once_after_direct_misses(monkeypatch):
+    watch = youtube.watch_url("dQw4w9WgXcQ")
+    track = youtube.track_url(youtube.pick(youtube.tracks(PLAYER))["url"])
+    calls = []
+    routes = {(host, "/v1/scrape"): crw_by_url({watch: WATCH, track: ""})
+              for host in ("pia-crw", "nord-crw")}
+
+    async def browser(vid):
+        if ("browser", "") in calls:
+            calls.append(("browser", ""))
+            return youtube.pick(youtube.tracks(PLAYER)), [(1, "hello")], ""
+        calls.append(("browser", ""))
+        return None, [], "empty"
+
+    async with httpx.AsyncClient(transport=transport(routes, calls)) as c:
+        f = Fetcher(cfg(), c)
+        monkeypatch.setattr(f, "_youtube_browser", browser)
+        page = await f.fetch(watch)
+        assert [h for h, _ in calls] == ["pia-crw", "pia-crw", "browser", "nord-crw", "nord-crw", "browser"]
+        assert page.via == "camofox/youtube" and not page.partial
+        assert f.metrics.get("bilatu_youtube_captions_total", lane="camofox", tool="browser", outcome="ok") == 1

@@ -67,6 +67,7 @@ class Fetcher:
         self.client = client
         self.metrics = metrics if metrics is not None else Metrics()
         self.history = LaneHistory()
+        self._caption_tasks: set[asyncio.Task] = set()
         self.converter = Converter()
         self.pacer = Pacer(cfg.per_domain_interval)
         self.slots = Slots(FETCHES_AT_ONCE)
@@ -526,61 +527,85 @@ class Fetcher:
         vid = youtube.video_id(url)
         if not vid:
             return None
-        player, lane, via = {}, None, "camofox"
+        # Watch-page health says little about timedtext. Keep a separate
+        # preference across video URLs, learned only from timestamped text.
+        key = "youtube:captions"
+        preferred = self.step_memory.get(key)
+        exits = self._ordered_lanes(site, "crw")
+        exits.sort(key=lambda lane: f"{lane.name}/crw" != preferred)
+        routes: list[Lane | None] = list(exits)
+        if self.cfg.camofox:
+            # None is the browser's own exit. Give a fresh context one more
+            # chance after trying the other exits, within the same deadline.
+            routes.insert(0 if preferred == "browser" else 1, None)
+            if routes[-1] is not None:
+                routes.append(None)
+
+        player, via = {}, ""
         track, segs = None, []
         why = "the caption request failed"
-        no_captions = False
-        exits = self._ordered_lanes(site, "crw")
-        for candidate in exits:
-            # A track can be tied to the exit that got the watch page. Get a new
-            # pair on each exit, leaving time for the browser on slow reads.
+        no_captions = browser = False
+        for index, candidate in enumerate(routes):
+            left = deadline - time.monotonic()
+            if left <= 1:
+                break
+            if candidate is None:
+                if no_captions or left <= 10:
+                    continue
+                # Keep time for the remaining HTTP exits on a browser timeout.
+                reserve = min(left / 2, 8 * sum(x is not None for x in routes[index + 1:]))
+                try:
+                    b_track, segs, why = await self._youtube_browser_attempt(vid, deadline - reserve)
+                except asyncio.TimeoutError:
+                    why = "the browser ran out of time"
+                except TargetRefused:
+                    raise
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    why = f"the browser failed ({type(exc).__name__})"
+                tried.append(f"camofox/youtube: {'ok' if segs else why}"[:160])
+                self._caption_result("camofox", "browser", "ok" if segs else "failed")
+                if not segs:
+                    continue
+                if not b_track["name"] and track and len(youtube.tracks(player)) == 1:
+                    b_track.update(name=track["name"], lang=track["lang"], asr=track["asr"])
+                browser, track = True, b_track
+                if not player:
+                    player = {"videoDetails": track.get("details", {})}
+                via = "camofox/youtube"
+                self._remember(key, None, "browser")
+                break
+
+            # A signed track must be read on the exit that got the player.
             limit = min(deadline, time.monotonic() + 12)
             got = await self._lane_raw(youtube.watch_url(vid), site, limit, tried,
                                        "YouTube watch page", only=candidate)
-            if not got:
-                continue
-            current = youtube.player_response(got[0].raw)
+            current = youtube.player_response(got[0].raw) if got else {}
             details = current.get("videoDetails")
-            if not isinstance(details, dict) or details.get("videoId") != vid:
-                tried.append(f"{candidate.name}/crw: missing YouTube player")
+            if not got or not isinstance(details, dict) or details.get("videoId") != vid:
+                self._caption_result(candidate.name, "crw", "no_player")
                 continue
             selected = youtube.pick(youtube.tracks(current))
             if not player or selected:
-                player, lane, via = current, candidate, got[0].via
+                player, via = current, f"{candidate.name}/{got[0].via}"
             if not selected:
-                if not track and youtube.uncaptioned(current):
+                empty = youtube.uncaptioned(current)
+                self._caption_result(candidate.name, "crw", "no_captions" if empty else "failed")
+                if empty and not track:
                     no_captions = True
-                    why = "the video has no captions"
-                    break
                 continue
+            no_captions = False
             track = selected
-            if not (turl := youtube.track_url(track["url"])):
-                continue
-            cap = await self._lane_raw(turl, site, limit, tried, "YouTube captions",
-                                       only=candidate, continuation=True)
-            if cap:
-                segs = youtube.segments(cap[0].raw or cap[0].markdown)
-                if segs:
-                    break
-                tried.append(f"{candidate.name}/crw: unreadable YouTube captions")
-
-        browser = False
-        if not segs and not no_captions and self.cfg.camofox and deadline - time.monotonic() > 10:
-            try:
-                b_track, segs, why = await self._youtube_browser_attempt(vid, deadline)
-                if segs:
-                    if not b_track["name"] and track and len(youtube.tracks(player)) == 1:
-                        b_track.update(name=track["name"], lang=track["lang"], asr=track["asr"])
-                    browser, track = True, b_track
-                    if not player:
-                        player = {"videoDetails": track.get("details", {})}
-            except asyncio.TimeoutError:
-                why = "the browser ran out of time"
-            except TargetRefused:
-                raise
-            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-                why = f"the browser failed ({type(exc).__name__})"
-            tried.append(f"camofox/youtube: {'ok' if segs else why}"[:160])
+            if turl := youtube.track_url(track["url"]):
+                cap = await self._lane_raw(turl, site, limit, tried, "YouTube captions",
+                                           only=candidate, continuation=True)
+                if cap:
+                    segs = youtube.segments(cap[0].raw or cap[0].markdown)
+            self._caption_result(candidate.name, "crw", "ok" if segs else "failed")
+            if segs:
+                self._remember(key, candidate.name, "crw")
+                break
+        if no_captions:
+            why = "the video has no captions"
         if not player:
             tried.append("YouTube: no player response, reading the page")
             return None
@@ -589,14 +614,26 @@ class Fetcher:
                 + ("; the captions are automatic, so names and numbers may be wrong" if track and track["asr"] else "")
                 if segs else f"description only: {why}")
         return Page(url, status=200, markdown=youtube.markdown(player, track, segs, why), via=via,
-                    title=title, note=note, partial=not segs, interrupted=not segs and not no_captions), lane
+                    title=title, note=note, partial=not segs, interrupted=not segs and not no_captions), None
+
+    def _caption_result(self, lane: str, tool: str, outcome: str) -> None:
+        self.metrics.inc("bilatu_youtube_captions_total", lane=lane, tool=tool, outcome=outcome)
 
     async def _youtube_browser_attempt(self, vid: str, deadline: float):
         result = None
 
         async def read() -> Page:
             nonlocal result
-            result = await asyncio.wait_for(self._youtube_browser(vid), deadline - time.monotonic() - 2)
+            # Cancel at the route deadline, but let the isolated tab and
+            # session finish closing without spending the next exit's time.
+            task = asyncio.create_task(self._youtube_browser(vid))
+            self._caption_tasks.add(task)
+            task.add_done_callback(self._caption_tasks.discard)
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), deadline - time.monotonic() - 2)
+            finally:
+                if not task.done():
+                    task.cancel()
             _, segments, error = result
             return Page("", markdown="captions" if segments else "", error=error)
 
